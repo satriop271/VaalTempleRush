@@ -903,14 +903,20 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
 
     bool royalOnBoard = false;
     bool royalAlreadyConnected = false;
+    bool architectConnected = false;
     for (int x = 0; x < 9; ++x) {
         for (int y = 0; y < 9; ++y) {
-            if (b.cells[x][y].occupied && IsRoyalAccessCell(b.cells[x][y])) {
+            if (!b.cells[x][y].occupied) continue;
+            if (IsRoyalAccessCell(b.cells[x][y])) {
                 royalOnBoard = true;
                 if (b.cells[x][y].inEntranceComp) royalAlreadyConnected = true;
             }
+            if (b.cells[x][y].inEntranceComp && IsArchitectCell(b.cells[x][y])) {
+                architectConnected = true;
+            }
         }
     }
+    const bool preStockForArchitect = architectConnected && !royalOnBoard;
 
     for (int cid = 0; cid < numClusters; ++cid) {
         std::array<std::array<int, 9>, 9> dist{};
@@ -1140,7 +1146,7 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
     // sorted by: end-of-path x=8 bait first (protect BOTH (8,3) & (8,5) on Atziri runs!), then spacious, then descending x!
     const bool hasEndOfPathBait  = b.cells[8][3].inEntranceComp || b.cells[8][5].inEntranceComp;
     const bool bothEndOfPathBait = b.cells[8][3].inEntranceComp && b.cells[8][5].inEntranceComp;
-    const bool wantEndX8         = royalAlreadyConnected ? !bothEndOfPathBait : !hasEndOfPathBait;
+    const bool wantEndX8         = (royalAlreadyConnected || preStockForArchitect) ? !bothEndOfPathBait : !hasEndOfPathBait;
     std::vector<std::pair<int, int>> legalFlanks;
     for (int pass = 0; pass < 2; ++pass) {
         for (int x = 8; x >= 0; --x) {
@@ -1157,6 +1163,22 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
     auto isFlankCrowded = [&](int x, int y) -> bool {
         return (x > 0 && b.cells[x - 1][y].occupied) || (x < 8 && b.cells[x + 1][y].occupied);
     };
+    // Before Royal Key exists, an edge block at (x,0) [or (x,8)] creates a 1-step-bridge Royal Key trap at (x,2) [or (x,6)].
+    // Avoid pinching that pocket shut with y=3/5 bait when non-pocket columns exist (never delay x=8 tip shields!).
+    auto pinchesRoyalPocket = [&](int x, int y) -> bool {
+        if (royalOnBoard || x >= 8) return false;
+        if (y == 3) {
+            if (!b.cells[x][0].occupied || b.cells[x][1].occupied || b.cells[x][2].occupied) return false;
+            if ((x > 0 && b.cells[x - 1][2].occupied) || (x < 8 && b.cells[x + 1][2].occupied)) return false;
+            return true;
+        }
+        if (y == 5) {
+            if (!b.cells[x][8].occupied || b.cells[x][7].occupied || b.cells[x][6].occupied) return false;
+            if ((x > 0 && b.cells[x - 1][6].occupied) || (x < 8 && b.cells[x + 1][6].occupied)) return false;
+            return true;
+        }
+        return false;
+    };
     std::stable_sort(legalFlanks.begin(), legalFlanks.end(), [&](const auto& a, const auto& c) {
         const bool aEnd = (wantEndX8 && a.first == 8);
         const bool cEnd = (wantEndX8 && c.first == 8);
@@ -1164,6 +1186,9 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
         const bool aCrowd = isFlankCrowded(a.first, a.second);
         const bool cCrowd = isFlankCrowded(c.first, c.second);
         if (aCrowd != cCrowd) return !aCrowd;
+        const bool aPocket = pinchesRoyalPocket(a.first, a.second);
+        const bool cPocket = pinchesRoyalPocket(c.first, c.second);
+        if (aPocket != cPocket) return !aPocket;
         if (a.first != c.first) return a.first > c.first;
         return b.cells[a.first][4].isPathTile && !b.cells[c.first][4].isPathTile;
     });
@@ -1184,6 +1209,11 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
     // require >=7 disposable non-Royal off-spine leaves on Atziri runs, >=3 on normal runs (0 needed once spine tip is locked!).
     const int minBaitLeaves = royalAlreadyConnected ? 7 : 3;
     const bool needMoreBait = !spineTipLocked && (disposableLeafCount < minBaitLeaves) && !legalFlanks.empty();
+    // Pre-Architect bait buffer (N=9 Architect waves delete 2-6 tiles, median 4; unplaced hand cards have 0% carryover):
+    // Spend FREE hand Fodder/RewardLeaf cards up to 6 leaves before fighting Architect (saving medallions for Atziri!).
+    const bool needPreStockHandBait =
+        b.spineComplete && !spineTipLocked && preStockForArchitect &&
+        (disposableLeafCount < 6) && !legalFlanks.empty();
 
     // Special handling for Architect's Reward Console inside IncursionTemple (Maxroll y=0/8 edge-blocking)
     if (b.isArchitectConsole && !b.cards.empty()) {
@@ -1487,6 +1517,10 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
                 b.bestCardIdx = findRole(RoomRole::Fodder);
                 if (b.bestCardIdx < 0) b.bestCardIdx = findNonForestRewardLeaf();
                 if (b.bestCardIdx < 0) b.bestCardIdx = findBestPathForBait(!needMoreBait);
+            }
+            if (b.bestCardIdx < 0 && needPreStockHandBait) {
+                b.bestCardIdx = findRole(RoomRole::Fodder);
+                if (b.bestCardIdx < 0) b.bestCardIdx = findNonForestRewardLeaf();
             }
             if (b.bestCardIdx < 0 && !canRunNow) {
                 b.bestCardIdx = findNonForestRewardLeaf();
@@ -2246,7 +2280,7 @@ inline const char* RoomRoleToStr(RoomRole r) {
 // Compact ~35-line human-readable snapshot of board state + exact Advisor decision.
 inline std::string FormatAdvisorSnapshotText(const ConsoleBoard& b, const std::string& utcIso) {
     std::ostringstream out;
-    out << "=== VaalTemple Advisor Snapshot (v0.6.0) | " << utcIso << " ===\n";
+    out << "=== VaalTemple Advisor Snapshot (v0.6.1) | " << utcIso << " ===\n";
     out << "Mode: " << (b.isArchitectConsole ? "ARCHITECT" : "HUB")
         << " | Action: \"" << b.actionText << "\""
         << " | Crystals: " << b.crystalsText

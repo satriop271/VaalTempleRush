@@ -57,7 +57,7 @@ Never break these invariants when modifying `VaalTempleAdvisor.h`:
 3. **Atziri Collapse Survival (Empirical `N=39` waves, `N=17` Atziri waves):**
    - Atziri destabilization deletes **7–10 tiles (median 8)** iteratively from degree-1 leaves inward.
    - **Spine tip `(8,4)` defense:** Stacking depth-2+ room chains **off `x=8`** (`(8,5)→(8,6)→(8,7)` or `(8,3)→(8,2)`) strictly dominates wide depth-1 leaves (2–15× safer by exact Markov DP). Stacking chains at **`x < 8` hurts** `(8,4)` by shrinking the simultaneous leaf pool.
-   - Target `>= 7` disposable off-spine leaves on Atziri runs (`>= 3` on normal runs), plus both `(8,3)` & `(8,5)` tip shields.
+   - Target `>= 7` disposable off-spine leaves on Atziri runs, pre-stock free hand `Fodder`/`RewardLeaf` cards up to `>= 6` leaves on Architect-connected runs (leaving `y=2 / y=6` Royal Key pockets under `y=0 / y=8` edge blocks open and saving medallions for Atziri), and `>= 3` on normal runs.
 4. **Lock & Medallion Economy:**
    - **Smart Lock-First:** Once `(8,4)` is locked (`isLocked`), skip generic bait. On Atziri runs with `Juatalotli`, if hand cards cannot reach 7 leaves, lock `(8,4)` first instead of placing redundant bait.
    - **Burn-on-sight:** `Hayoxi` / `Xipocado` → at `>= 5/6` burn `Quipolatl` (0 risk) → `Estazunti` (non-Atziri only) → surplus `Uromoti` (`>= 2`) before wasting `Puhuarte`.

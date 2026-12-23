@@ -651,6 +651,47 @@ int main(int argc, char** argv) {
         assert(!(b10.primaryTargetX == 6 && b10.primaryTargetY == 2));
         assert(b10.cells[6][2].hint == VaalTemple::EmptyHint::None);
         assert(b10.cells[2][3].hint == VaalTemple::EmptyHint::None);
+
+        // Case 11 (v0.6.1): Pre-Architect free hand bait (<=6 leaves) + Royal Key y=2/6 pocket preservation!
+        VaalTemple::ConsoleBoard b11{};
+        b11.open = true;
+        b11.hasDoorMasks = true;
+        b11.actionText = "run temple";
+        b11.atziriCell.occupied = true;
+        b11.medallionsCur = 3; b11.medallionsMax = 6;
+        for (int x = 0; x < 9; ++x) {
+            b11.cells[x][4].occupied = true;
+            b11.cells[x][4].isPathTile = (x > 0);
+            b11.cells[x][4].doorMask = 0x0F;
+        }
+        // Architect connected via (7,5)->(7,6), 3 existing leaves ((8,3), (1,3), (7,6) Architect)
+        b11.cells[7][5].occupied = true; b11.cells[7][5].doorMask = 0x05; b11.cells[7][5].roomName = "Guardhouse";
+        b11.cells[7][6].occupied = true; b11.cells[7][6].roomTypeId = 0x14; b11.cells[7][6].doorMask = 0x01; b11.cells[7][6].roomName = "Architect's Chamber";
+        b11.cells[8][3].occupied = true; b11.cells[8][3].doorMask = 0x04; b11.cells[8][3].roomName = "Sealed Vault";
+        b11.cells[1][3].occupied = true; b11.cells[1][3].doorMask = 0x04; b11.cells[1][3].roomName = "Sealed Vault";
+        // Edge block at (5,0) creates a Royal Key trap at (5,2); (4,0) is empty -> (4,3) must beat (5,3)!
+        b11.cells[5][0].occupied = true; b11.cells[5][0].roomTypeId = 0x16; b11.cells[5][0].roomName = "Kishara's Vault";
+        b11.medallions = { {0, 0, false, false, false, 0, 0, 0, 0, "Uromoti", ""} };
+        b11.cards = { {0, 0, "Dynamo"}, {1, 0, "Guardhouse"} };
+        // 1st free fodder card: MUST double-shield (8,4) at (8,5)!
+        VaalTemple::AnalyzeBoard(b11);
+        assert(!b11.readyToRun && b11.bestCardIdx == 1);
+        assert(b11.primaryTargetX == 8 && b11.primaryTargetY == 5);
+        // Place (8,5) and block (6,3)/(6,5)/(5,5) so comparison is (5,3) [pinches (5,2) pocket!] vs (4,3) [no pocket!]:
+        b11.cells[8][5].occupied = true; b11.cells[8][5].doorMask = 0x01; b11.cells[8][5].roomName = "Guardhouse";
+        b11.cells[6][3].occupied = true; b11.cells[6][3].doorMask = 0x04; b11.cells[6][3].roomName = "Sealed Vault";
+        // Wait: (6,3) makes (5,3) crowded too; instead leave (6,3) empty and put an edge block at (6,0) AND (5,0) so (4,3) wins over (6,3) & (5,3)!
+        b11.cells[6][3].occupied = false; b11.cells[6][3].doorMask = 0; b11.cells[6][3].roomName.clear();
+        b11.cells[6][0].occupied = true; b11.cells[6][0].roomTypeId = 0x16;
+        b11.cells[6][8].occupied = true; b11.cells[6][8].roomTypeId = 0x16;
+        b11.cells[5][8].occupied = true; b11.cells[5][8].roomTypeId = 0x16;
+        VaalTemple::AnalyzeBoard(b11);
+        assert(!b11.readyToRun && b11.bestCardIdx == 1);
+        assert(b11.primaryTargetX == 4); // Skips x=6 and x=5 to keep (6,2)/(6,6)/(5,2)/(5,6) Royal pockets open!
+        // When only Dynamo + Uromoti remain at 4 leaves before Architect -> MUST NOT burn Uromoti or Dynamo!
+        b11.cards = { {0, 0, "Dynamo"} };
+        VaalTemple::AnalyzeBoard(b11);
+        assert(b11.readyToRun && b11.bestCardIdx == -1 && b11.bestMedallionIdx == -1);
     }
 
     // 4. Persistence round-trip: Inventory poison cleaned, medallions reloaded, preRunSnapshot reloaded
@@ -687,6 +728,6 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all(tmpDir, ec);
     }
 
-    std::cout << "SELF_CHECK_OK: v0.6.0 all assertions passed (directed-placement, atziri-7leaf, lock-all-atziri, room-vs-path-loop, atziri-east-door, puhuarte-gate, surplus-uromoti, auto-room-id, smart-lock-first, x8-room-chain, 0x40-fixed-doors, loop-guard)\n";
+    std::cout << "SELF_CHECK_OK: v0.6.1 all assertions passed (pre-architect-bait, royal-pocket-guard, directed-placement, atziri-7leaf, lock-all-atziri, room-vs-path-loop, atziri-east-door, puhuarte-gate, surplus-uromoti, auto-room-id)\n";
     return 0;
 }

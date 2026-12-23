@@ -309,7 +309,7 @@ public:
         m_preRunSnap = VaalTemple::LoadPreRunSnapshot(ResolveDataDir());
         m_lastAreaCounter = 0;
         m_pendingTempleZoneDump = false;
-        ctx()->Log.Info("VaalTempleRush v0.6.0 enabled (Directed Room Placement + 7-Leaf Atziri Buffer + Lock-All Atziri)");
+        ctx()->Log.Info("VaalTempleRush v0.6.1 enabled (Pre-Architect Bait & Royal Pocket Guard + Directed Placement)");
     }
 
     void OnDisable() override {
@@ -330,7 +330,7 @@ public:
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         }
 
-        ImGui::TextColored(ImVec4(0.96f, 0.78f, 0.30f, 1.0f), "Vaal Temple Rush — Atziri Advisor & Telemetry (v0.6.0)");
+        ImGui::TextColored(ImVec4(0.96f, 0.78f, 0.30f, 1.0f), "Vaal Temple Rush — Atziri Advisor & Telemetry (v0.6.1)");
         ImGui::TextDisabled("1-Glance isometric 9x9 overlay + hover tooltip learner + collapse diff logger.");
         ImGui::Separator();
 
@@ -1888,6 +1888,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "VaalTempleRush",
     "Vaal Temple Rush",
-    "0.6.0",
+    "0.6.1",
     "satriop271",
-    "Vaal Temple Atziri Rush: Directed Room Placement, Frame-1 Auto-ID, 7-Leaf Atziri Buffer, Smart Lock-First, Loop Guard.")
+    "Vaal Temple Atziri Rush: Pre-Architect Bait & Royal Pocket Guard, Directed Placement, Frame-1 Auto-ID, 7-Leaf Buffer.")
