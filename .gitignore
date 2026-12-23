@@ -1,0 +1,19 @@
+# Visual Studio / MSBuild outputs
+x64/
+Release/
+Debug/
+bin/
+obj/
+.vs/
+*.user
+*.aps
+*.ipch
+*.VC.db
+*.obj
+*.exe
+*.pdb
+*.iobj
+*.ipdb
+*.lib
+*.exp
+*.zip
