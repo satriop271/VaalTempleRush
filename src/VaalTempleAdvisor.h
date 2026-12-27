@@ -1106,6 +1106,7 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
                 if (b.cells[x][y].occupied || y == 4) continue;
                 if (useEmptyCanPlace && !b.cells[x][y].canPlace) continue;
                 const int rawAdj = countRawAdjEntrance(x, y);
+                if (y != 3 && y != 5 && rawAdj >= 2) continue; // never wedge a deep room-chain between two branches!
                 int adjEnt = 0;
                 bool upg = false;
                 for (int dir = 0; dir < 4; ++dir) {
@@ -1655,6 +1656,7 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
     int bestBridgeX = -1, bestBridgeY = -1, bestBridgeDist = 999, bestBridgeAtzDist = 999;
     bool bestBridgeIsRoyalWin = false;
     int bestUpgX = -1, bestUpgY = -1;
+    bool bestUpgShieldsTip = false;
     for (int x = 0; x < 9; ++x) {
         for (int y = 0; y < 9; ++y) {
             auto& c = b.cells[x][y];
@@ -1668,6 +1670,7 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
             const int rawAdjEnt = countRawAdjEntrance(x, y);
             int adjEntrance = 0;
             bool upgradesAdj = false;
+            bool attachesVertX8 = false;
             for (int dir = 0; dir < 4; ++dir) {
                 const int nx = x + kDx[dir], ny = y + kDy[dir];
                 if (nx < 0 || nx >= 9 || ny < 0 || ny >= 9 || !b.cells[nx][ny].inEntranceComp) continue;
@@ -1688,6 +1691,7 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
                 if (attached) {
                     ++adjEntrance;
                     if (triggersUpg || roomChainAttach) upgradesAdj = true;
+                    if (x == 8 && nx == 8) attachesVertX8 = true;
                 }
             }
             if (adjEntrance == 0) {
@@ -1702,7 +1706,8 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
             const bool isRoyalBridge = bestBridgeIsRoyal[x][y];
             // Step 4 already enforced per-cluster maxBridgeSteps (8 for Royal, 4 for Architect if 0 Royal, 2 otherwise)
             const bool allowBridge = b.spineComplete && (bridgeSteps < 999);
-            const bool isLoopRisk = isPathFocus ? (rawAdjEnt >= 2) : (adjEntrance >= 2);
+            // Never wedge a deep room-chain tile (y != 3 && y != 5) between two separate connected branches!
+            const bool isLoopRisk = (isPathFocus || (y != 3 && y != 5)) ? (rawAdjEnt >= 2) : (adjEntrance >= 2);
 
             if (y == 4) {
                 c.hint = (x == b.firstSpineGapX) ? EmptyHint::SpineNext : EmptyHint::SpineLater;
@@ -1728,9 +1733,13 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
             } else if (upgradesAdj) {
                 c.hint = EmptyHint::UpgradeAdj;
                 c.hintTag = "UPGRADE";
-                if (bestUpgX < 0 || x > bestUpgX) {
+                const bool betterUpg = (bestUpgX < 0) ||
+                    (attachesVertX8 && !bestUpgShieldsTip) ||
+                    (attachesVertX8 == bestUpgShieldsTip && x > bestUpgX);
+                if (betterUpg) {
                     bestUpgX = x;
                     bestUpgY = y;
+                    bestUpgShieldsTip = attachesVertX8;
                 }
             } else if ((y == 3 || y == 5) && b.cells[x][4].inEntranceComp) {
                 c.hint = EmptyHint::FlankBuffer;
@@ -1893,12 +1902,15 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
                     b.primaryTargetTag = "ROYAL #1";
                 }
                 break;
-            case RoomRole::Fodder:
+            case RoomRole::Fodder: {
+                const bool upgBeatsBait = (bestUpgX >= 0) &&
+                    !(wantEndX8 && bestBaitX == 8 && !bestUpgShieldsTip) &&
+                    !(needMoreBait && bestBaitX >= 0 && bestUpgY != 3 && bestUpgY != 5 && !bestUpgShieldsTip);
                 if (canOneStepRoomBridge) {
                     b.primaryTargetX = bestBridgeX;
                     b.primaryTargetY = bestBridgeY;
                     b.primaryTargetTag = bridgeTag;
-                } else if (bestUpgX >= 0 && !(wantEndX8 && bestBaitX == 8 && bestUpgX < 8)) {
+                } else if (upgBeatsBait) {
                     b.primaryTargetX = bestUpgX;
                     b.primaryTargetY = bestUpgY;
                     b.primaryTargetTag = "UPGRADE #1";
@@ -1908,12 +1920,16 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
                     b.primaryTargetTag = "BAIT #1";
                 }
                 break;
-            case RoomRole::RewardLeaf:
+            }
+            case RoomRole::RewardLeaf: {
+                const bool upgBeatsBait = (bestUpgX >= 0) &&
+                    !(wantEndX8 && bestBaitX == 8 && !bestUpgShieldsTip) &&
+                    !(needMoreBait && bestBaitX >= 0 && bestUpgY != 3 && bestUpgY != 5 && !bestUpgShieldsTip);
                 if (canOneStepRoomBridge) {
                     b.primaryTargetX = bestBridgeX;
                     b.primaryTargetY = bestBridgeY;
                     b.primaryTargetTag = bridgeTag;
-                } else if (bestUpgX >= 0 && !(wantEndX8 && bestBaitX == 8 && bestUpgX < 8)) {
+                } else if (upgBeatsBait) {
                     b.primaryTargetX = bestUpgX;
                     b.primaryTargetY = bestUpgY;
                     b.primaryTargetTag = "UPGRADE #1";
@@ -1923,6 +1939,7 @@ inline void AnalyzeBoard(ConsoleBoard& b) {
                     b.primaryTargetTag = "LEAF #1";
                 }
                 break;
+            }
             case RoomRole::AvoidSpine:
                 if (canOneStepRoomBridge) {
                     b.primaryTargetX = bestBridgeX;
@@ -2280,7 +2297,7 @@ inline const char* RoomRoleToStr(RoomRole r) {
 // Compact ~35-line human-readable snapshot of board state + exact Advisor decision.
 inline std::string FormatAdvisorSnapshotText(const ConsoleBoard& b, const std::string& utcIso) {
     std::ostringstream out;
-    out << "=== VaalTemple Advisor Snapshot (v0.6.1) | " << utcIso << " ===\n";
+    out << "=== VaalTemple Advisor Snapshot (v0.6.2) | " << utcIso << " ===\n";
     out << "Mode: " << (b.isArchitectConsole ? "ARCHITECT" : "HUB")
         << " | Action: \"" << b.actionText << "\""
         << " | Crystals: " << b.crystalsText

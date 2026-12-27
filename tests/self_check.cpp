@@ -692,6 +692,32 @@ int main(int argc, char** argv) {
         b11.cards = { {0, 0, "Dynamo"} };
         VaalTemple::AnalyzeBoard(b11);
         assert(b11.readyToRun && b11.bestCardIdx == -1 && b11.bestMedallionIdx == -1);
+
+        // Case 12 (v0.6.2): Never wedge a deep room-chain (8,2) between two branches (7,2)+(8,3) [095718]!
+        VaalTemple::ConsoleBoard b12{};
+        b12.open = true;
+        b12.hasDoorMasks = true;
+        b12.actionText = "run temple";
+        b12.atziriCell.occupied = true;
+        for (int x = 0; x < 9; ++x) {
+            b12.cells[x][4].occupied = true;
+            b12.cells[x][4].isPathTile = (x > 0);
+            b12.cells[x][4].doorMask = 0x0F;
+        }
+        // x=6 branch snaking right: (6,3)->(6,2)->(7,2) Prosthetic Research; x=8 has (8,3) Thaumaturge + (8,5) Workshop
+        b12.cells[6][3].occupied = true; b12.cells[6][3].doorMask = 0x05; b12.cells[6][3].roomName = "Prosthetic Research";
+        b12.cells[6][2].occupied = true; b12.cells[6][2].doorMask = 0x06; b12.cells[6][2].roomName = "Surgeon's Ward";
+        b12.cells[7][2].occupied = true; b12.cells[7][2].doorMask = 0x08; b12.cells[7][2].roomName = "Prosthetic Research";
+        b12.cells[8][3].occupied = true; b12.cells[8][3].doorMask = 0x04; b12.cells[8][3].roomName = "Thaumaturge's Laboratory";
+        b12.cells[8][5].occupied = true; b12.cells[8][5].doorMask = 0x01; b12.cells[8][5].roomName = "Workshop";
+        b12.cells[6][5].occupied = true; b12.cells[6][5].doorMask = 0x05; b12.cells[6][5].roomName = "Bronzeworks";
+        b12.cells[6][6].occupied = true; b12.cells[6][6].roomTypeId = 0x1b; b12.cells[6][6].doorMask = 0x01; b12.cells[6][6].roomName = "Royal Access Chamber";
+        b12.cards = { {0, 0, "Guardhouse"} };
+        VaalTemple::AnalyzeBoard(b12);
+        // (8,2) has rawAdjEnt==2 ((7,2)+(8,3)) -> MUST be LoopTrap, and Guardhouse MUST add a fresh flank leaf (y=3 or y=5)!
+        assert(b12.cells[8][2].hint == VaalTemple::EmptyHint::LoopTrap);
+        assert(!(b12.primaryTargetX == 8 && b12.primaryTargetY == 2));
+        assert(b12.primaryTargetY == 3 || b12.primaryTargetY == 5);
     }
 
     // 4. Persistence round-trip: Inventory poison cleaned, medallions reloaded, preRunSnapshot reloaded
@@ -728,6 +754,6 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all(tmpDir, ec);
     }
 
-    std::cout << "SELF_CHECK_OK: v0.6.1 all assertions passed (pre-architect-bait, royal-pocket-guard, directed-placement, atziri-7leaf, lock-all-atziri, room-vs-path-loop, atziri-east-door, puhuarte-gate, surplus-uromoti, auto-room-id)\n";
+    std::cout << "SELF_CHECK_OK: v0.6.2 all assertions passed (deep-wedge-loop-guard, pre-architect-bait, royal-pocket-guard, directed-placement, atziri-7leaf, lock-all-atziri, room-vs-path-loop, atziri-east-door, puhuarte-gate, surplus-uromoti, auto-room-id)\n";
     return 0;
 }
