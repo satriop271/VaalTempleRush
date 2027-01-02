@@ -1,35 +1,30 @@
-// PluginSDK.h — C++ wrapper for writing POEFixer plugins (SDK v6).
+// PluginSDK.h: the C++ wrapper for writing POEFixer plugins (SDK v6).
 //
 // Writing a plugin:
 //   1. Subclass PluginSDK::Plugin, implement GetName() plus the hooks you need
 //      (OnEnable / DrawUI / DrawSettings / SaveSettings).
 //   2. Export a factory + deleter from your DLL:
-//        extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin()            { return new MyPlugin(); }
-//        extern "C" PLUGIN_API void               DestroyPlugin(Plugin* p)  { delete p; }
+//        extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin()                       { return new MyPlugin(); }
+//        extern "C" PLUGIN_API void               DestroyPlugin(PluginSDK::Plugin* p)  { delete p; }
 //      (PluginSDK_AttachHost is emitted for you when PLUGIN_EXPORTS is defined.)
-//   2b. Describe the plugin ONCE, in one .cpp, after including imgui.h and this
-//      header, at global scope, string literals only, one argument per line
-//      (the publish tool reads it):
+//   3. Describe the plugin ONCE, in one .cpp, after including imgui.h and this header, at global
+//      scope, string literals only, one argument per line (the publish tool reads it):
 //        POEFIXER_PLUGIN_INFO(
 //            "MyPlugin",                        // id = folder name = DLL name, [A-Za-z0-9_]
 //            "My Plugin",                       // display name (UTF-8)
 //            "1.0.0",                           // X.Y.Z: X 1-3 digits, Y and Z one digit
 //            "Your Name",                       // author (UTF-8)
 //            "One short sentence: what a player gets from it.")   // <= 200 bytes
-//      It emits the PluginSDK_GetInfo export the host checks BEFORE CreatePlugin
-//      (and fills ImGui's word-wrap tables in the plugin's own ImGui copy at load);
-//      a DLL without it is refused as built for an older POE2Fixer. The plugin
-//      itself may call PluginSDK_GetInfo() (e.g. to show its own version).
-//      For a consistent settings look, see PluginUi.h (cards, label columns, tips).
-//      For your texts in the program's language, see PluginI18n.h (lang/<code>.json, I18n::Tr).
-//   3. Build as an x64 DLL with PLUGIN_EXPORTS defined; drop it in Plugins/<Name>/.
+//      The host checks the export this emits BEFORE CreatePlugin; a DLL without it is refused.
+//   4. Build as an x64 DLL with PLUGIN_EXPORTS defined; drop it in Plugins/<Name>/.
+//   See also PluginUi.h (a consistent settings look), PluginI18n.h (texts in the program's language)
+//   and PluginInfoWindow.h (a small window with the host's gear menu).
 //
 // Inside the plugin, reach the host through ctx(): ctx()->Game.GetSnapshot(),
-// ctx()->Entities.Enumerate(...), etc. Returned values are per-call copies and
-// their std::string fields are already materialized (safe to keep). To draw,
-// set ImGui's context from ctx()->ImGuiContext at every entry point that draws:
-// DrawUI and DrawSettings may run in two different contexts (see
-// PluginSDK_BindImGui below).
+// ctx()->Entities.Enumerate(...), etc. Returned values are copies with their std::string fields
+// already filled, safe to keep (the one exception: Inventory.GetName). To draw, set ImGui's context
+// from ctx()->ImGuiContext at every entry point that draws: DrawUI and DrawSettings may run in two
+// different contexts (see PluginSDK_BindImGui below).
 #pragma once
 
 #include "PluginAbi.h"
@@ -41,6 +36,8 @@
 #include <optional>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <utility>
 #include <filesystem>
 #include <Windows.h>
@@ -52,9 +49,7 @@
     #define PLUGIN_API __declspec(dllimport)
 #endif
 
-// ---------------------------------------------------------------------------
-// Plugin info (POEFIXER_PLUGIN_INFO) — see PluginInfoAbi in PluginAbi.h.
-// ---------------------------------------------------------------------------
+// The info block (POEFIXER_PLUGIN_INFO); see PluginInfoAbi in PluginAbi.h.
 namespace PluginSDK::detail {
 
 constexpr bool IsAsciiDigit(char c) { return c >= '0' && c <= '9'; }
@@ -109,8 +104,7 @@ inline constexpr int IMGUI_VERSION_NUM = 0;
 // plugin code can read its own info (PluginSDK_GetInfo()->version).
 extern "C" PLUGIN_API const PluginInfoAbi* PluginSDK_GetInfo();
 
-// Use exactly once per plugin, at global scope in one .cpp, after including
-// imgui.h and PluginSDK.h. String literals only, one argument per line.
+// Exactly once per plugin (step 3 at the top of this file).
 #define POEFIXER_PLUGIN_INFO(PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION, PLUGIN_AUTHOR, PLUGIN_DESCRIPTION)    \
     static_assert(::PluginSDK::detail::IsValidPluginId("" PLUGIN_ID),                                     \
         "POEFIXER_PLUGIN_INFO: the id must be 1-64 characters of A-Z, a-z, 0-9 and _ "                   \
@@ -243,6 +237,7 @@ enum class ModKind : int32_t {
     Crucible  = PSDK_MOD_KIND_CRUCIBLE,
 };
 
+// Historical names: see PsdkStatSource (PluginAbi.h) for what each list really holds.
 enum class StatSource : int32_t {
     Items = PSDK_STAT_SOURCE_ITEMS,
     Buffs = PSDK_STAT_SOURCE_BUFFS,
@@ -268,27 +263,43 @@ class SekhemaService;
 class Plugin;
 struct Context;
 
-// Copy a host-owned string/wstring (by address) into an owned value. The
-// wrapper structs below call these for you, so their std::string fields are
-// already resolved and safe to keep past the call.
+namespace detail {
+// One text through the host's query-then-fill getters: call(buffer, units) answers the text's size
+// with its NUL and fills the buffer only when all of it fits (PluginAbi.h). A text of up to 255
+// units, nearly every one, takes a single call. A text read live from the game may change between
+// two calls, so only the last answer counts: one that still does not fit after three more calls
+// reads as empty, never cut or padded.
+template <typename Char, typename Call>
+std::basic_string<Char> ReadHostText(Call&& call) {
+    constexpr size_t kStackUnits = 256;
+    Char stack[kStackUnits];   // not zeroed: only what the host wrote is read
+    size_t size = call(stack, kStackUnits);
+    if (size <= 1) return {};
+    if (size <= kStackUnits) return std::basic_string<Char>(stack, size - 1);
+    std::basic_string<Char> text;
+    for (int round = 0; round < 3; ++round) {
+        text.resize(size);
+        const size_t again = call(text.data(), size);
+        if (again <= 1) return {};
+        if (again <= size) {
+            text.resize(again - 1);
+            return text;
+        }
+        size = again;
+    }
+    return {};
+}
+} // namespace detail
+
+// Copy a host-owned string/wstring (by address) into an owned value.
 inline std::string FetchString(uintptr_t addr, const HostAbi* abi) {
     if (!addr || !abi || !abi->memory.read_string) return {};
-    size_t needed = abi->memory.read_string(addr, nullptr, 0);
-    if (needed <= 1) return {};
-    std::string s;
-    s.resize(needed - 1);
-    abi->memory.read_string(addr, s.data(), needed);
-    return s;
+    return detail::ReadHostText<char>([&](char* buf, size_t size) { return abi->memory.read_string(addr, buf, size); });
 }
 
 inline std::wstring FetchWString(uintptr_t addr, const HostAbi* abi) {
     if (!addr || !abi || !abi->memory.read_wstring) return {};
-    size_t needed = abi->memory.read_wstring(addr, nullptr, 0);
-    if (needed <= 1) return {};
-    std::wstring s;
-    s.resize(needed - 1);
-    abi->memory.read_wstring(addr, s.data(), needed);
-    return s;
+    return detail::ReadHostText<wchar_t>([&](wchar_t* buf, size_t size) { return abi->memory.read_wstring(addr, buf, size); });
 }
 
 // Like FetchWString but narrows to std::string. Intended for ASCII-only internal
@@ -302,11 +313,8 @@ inline std::string FetchWStringNarrow(uintptr_t addr, const HostAbi* abi) {
     return s;
 }
 
-// ---------------------------------------------------------------------------
-// Owned views of the ABI PODs. Each ::FromAbi() copies out of the host struct
-// and resolves string addresses, so instances are self-contained and safe to
-// store. Field meanings match the matching *Abi struct in PluginAbi.h.
-// ---------------------------------------------------------------------------
+// Owned views of the ABI PODs. Each ::FromAbi() copies the host struct and resolves its string
+// addresses, so an instance is safe to store. Field meanings: the matching *Abi struct in PluginAbi.h.
 
 struct Vital {
     int   Current = 0;
@@ -523,7 +531,7 @@ struct TriggerableBlockage {
 };
 
 struct MinimapIcon {
-    uintptr_t DatRowAddress = 0;
+    uintptr_t DatRowAddress = 0;   // GAME address; its first 8 bytes point to the icon's UTF-16 path (Memory.ReadWString)
     bool      Valid = false;
 
     static MinimapIcon FromAbi(const MinimapIconAbi& a) {
@@ -549,7 +557,7 @@ struct StateMachine {
 };
 
 struct Base {
-    std::string BaseTypeName;   // localized display name, UTF-8 (host 347+; '?' per non-ASCII char before)
+    std::string BaseTypeName;   // localized display name, UTF-8 (host 347+)
     uint8_t     Width = 0;
     uint8_t     Height = 0;
     bool        Valid = false;
@@ -595,7 +603,7 @@ struct Mods {
 };
 
 struct Stats {
-    int  CurrentWeaponIndex = 0;
+    int  CurrentWeaponIndex = 0;   // 0-based: see ActiveWeaponSet
     bool IsShapeshifted = false;
     bool Valid = false;
 
@@ -606,10 +614,15 @@ struct Stats {
         s.Valid              = a.valid != 0;
         return s;
     }
+
+    // The weapon set in use, as the game numbers them: 1, 2 or 3; 0 = not known. Set 1 is worn in the inventories 3
+    // and 4, set 2 in 15 and 16. The game also changes the set by itself, for a skill bound to the other one.
+    int ActiveWeaponSet() const {
+        return Valid && CurrentWeaponIndex >= 0 && CurrentWeaponIndex <= 2 ? CurrentWeaponIndex + 1 : 0;
+    }
 };
 
-// Animation state only. For a unit's current action (casting/target cell) use
-// ComponentsService::ReadActorAction instead.
+// Animation state only; a unit's current action is ComponentsService::ReadActorAction.
 struct Actor {
     std::string AnimationName;
     int         AnimationId = 0;
@@ -624,15 +637,16 @@ struct Actor {
     }
 };
 
-// A unit's current action: Flags bitmask (IsUsingAbility() tests bit 0x400)
-// plus the target grid cell. From ComponentsService::ReadActorAction.
+// A unit's current action: the game's raw Flags bitmask (IsUsingAbility() tests
+// bit 0x800, its place since PoE2 1.0; 0x400 is another flag there) plus the
+// target grid cell. From ComponentsService::ReadActorAction.
 struct ActorAction {
     int  Flags = 0;
     int  DestX = 0;
     int  DestY = 0;
     bool Valid = false;
 
-    bool IsUsingAbility() const { return (Flags & 0x400) != 0; }
+    bool IsUsingAbility() const { return (Flags & 0x800) != 0; }
 
     static ActorAction FromAbi(const ActorActionAbi& a) {
         ActorAction r;
@@ -720,10 +734,8 @@ struct ActiveSkill {
     uintptr_t GrantedEffectStatSetsPerLevelAddr = 0;
     uintptr_t SkillDetailsAddr = 0;
 
-    // Visible-bar placement (host-decoded). SkillSlotIndex = 0-based bar slot, or
-    // -1 when the skill is not a directly-socketed skill on the main bar. For each
-    // slot i, the unique skill with IsOnSkillBar && SkillSlotIndex == i is the
-    // icon drawn there (e.g. to overlay its DPS). 0 if the host predates this field.
+    // Place on the visible main skill bar (0-based); -1 when the skill is not socketed on that bar
+    // directly. At most one skill answers each slot: the one whose icon is drawn there.
     int  SkillSlotIndex = -1;
     bool IsOnSkillBar   = false;
 
@@ -777,12 +789,17 @@ struct Mod {
     std::string Name;          // the first stat key (an ASCII id, not display text)
     std::string StatKey;
     std::string AffixName;     // localized affix name ("of the Ox"), UTF-8 (host 347+)
-    std::string Id;            // Mods.dat Id (disambiguates shared stat keys); "" if host predates this field
+    std::string Id;            // Mods.dat Id: match on it, many mods share a stat key
     uint32_t    Hash32 = 0;    // Mods.dat HASH32 catalog key
     int   GenerationType = 0;
     float Value0 = 0.f;
     float Value1 = 0.f;
     ModKind Kind = ModKind::Implicit;
+    // Every rolled value (at most 8) and the stat keys, StatKeys[i] that of Values[i], from
+    // InventoryService::ReadItemMods on a host that has them (HasAllModValues, desktop 438+); empty otherwise. StatKeys
+    // can be shorter than Values: the host finds the keys of a mod's first four stats only.
+    std::vector<int32_t>     Values;
+    std::vector<std::string> StatKeys;
 
     static Mod FromAbi(const ModAbi& a, ModKind kind, const HostAbi* abi) {
         Mod m;
@@ -797,6 +814,27 @@ struct Mod {
         m.Hash32         = a.hash32;
         return m;
     }
+
+    // The same mod with all its values. The fields an older host gives read as they do there: a mod without a stat
+    // key has its Id as Name and StatKey.
+    static Mod FromAbi(const ItemModExAbi& a) {
+        Mod m;
+        const auto text = [](const char* s) { return s ? std::string(s) : std::string(); };
+        const auto count = [](int32_t n) { return static_cast<size_t>(n < 0 ? 0 : (n > 8 ? 8 : n)); };
+        static_assert(sizeof(a.values) / sizeof(a.values[0]) == 8 && sizeof(a.stat_keys) / sizeof(a.stat_keys[0]) == 8);
+        m.GenerationType = a.generation_type;
+        m.Hash32         = a.hash32;
+        m.Kind           = static_cast<ModKind>(a.kind);
+        m.Id             = text(a.id);
+        m.AffixName      = text(a.affix_name);
+        m.Values.assign(a.values, a.values + count(a.value_count));
+        for (size_t i = 0; i < count(a.stat_key_count); ++i) m.StatKeys.push_back(text(a.stat_keys[i]));
+        if (m.Values.size() > 0) m.Value0 = static_cast<float>(m.Values[0]);
+        if (m.Values.size() > 1) m.Value1 = static_cast<float>(m.Values[1]);
+        m.Name    = m.StatKeys.empty() ? m.Id : m.StatKeys.front();
+        m.StatKey = m.Name;
+        return m;
+    }
 };
 
 struct ItemMods {
@@ -806,6 +844,7 @@ struct ItemMods {
     int CraftedModCount = 0;
     bool IsIdentified = false;
     bool IsCorrupted = false;
+    // The next four: always false on an older host (ComponentsService::ReadMods has them there).
     bool IsSplit = false;
     bool IsMirrored = false;
     bool IsRelic = false;
@@ -816,11 +855,21 @@ struct ItemMods {
     std::vector<Mod> HellscapeMods;
     std::vector<Mod> CrucibleMods;
     bool Valid = false;
+
+    void Add(Mod mod) {   // to the list of its Kind
+        switch (mod.Kind) {
+            case ModKind::Implicit:  ImplicitMods.push_back(std::move(mod));  break;
+            case ModKind::Explicit:  ExplicitMods.push_back(std::move(mod));  break;
+            case ModKind::Enchant:   EnchantMods.push_back(std::move(mod));   break;
+            case ModKind::Hellscape: HellscapeMods.push_back(std::move(mod)); break;
+            case ModKind::Crucible:  CrucibleMods.push_back(std::move(mod));  break;
+            default: break;
+        }
+    }
 };
 
-// One monster modifier from an ObjectMagicProperties component
-// (ComponentsService::EnumerateMonsterMods). Match on Id (most stable),
-// Metadata, or a hash. Metadata is empty for non-monster mods.
+// One monster modifier (ComponentsService::EnumerateMonsterMods). Match on Id (most stable),
+// Metadata, or a hash. Metadata is empty for a mod that is no monster mod.
 struct MonsterMod {
     std::string Id;        // Mods.dat Id, e.g. "MonsterAbyssLightlessFaction1"
     std::string Name;      // Mods.dat Name (display), e.g. "Abyssal"; localized UTF-8 (host 347+)
@@ -841,12 +890,9 @@ struct MonsterMod {
     }
 };
 
-// A ground effect read from a VisibleServerGroundEffect entity's "GroundEffect"
-// component (ComponentsService::ReadGroundEffect, by ENTITY address). Lets a
-// plugin tell apart the many same-pathed ground effects and draw an accurate
-// world-space area. Match on TypeId — the stable, patch-independent key. The
-// entity's world position comes from the entity itself (Entity / Positioned /
-// Render), so it is not duplicated here.
+// A ground effect read from a VisibleServerGroundEffect entity (ComponentsService::ReadGroundEffect).
+// Match on TypeId, which tells apart the many effects that share one path and survives patches. The
+// position is the entity's own.
 struct GroundEffect {
     bool        Valid = false;
     std::string TypeId;        // groundeffecttypes.Id — the stable key, e.g. "ShockedGround"
@@ -885,7 +931,7 @@ struct UiElement {
     uint8_t   ScaleIndex = 0;
     bool      IsVisible = false;
     bool      HasPositionModifier = false;
-    uintptr_t StringIdAddress = 0;
+    uintptr_t StringIdAddress = 0;   // GAME address of the text's std::wstring (Memory.ReadStdWString); or call GetText
     bool      Valid = false;
 
     static UiElement FromAbi(const UiElementAbi& a) {
@@ -999,10 +1045,8 @@ struct TgtLocation {
     }
 };
 
-// One generated room of the current area (TerrainService::GetAreaRooms): the
-// AreaGraph rooms the host Radar matches its room targets (room_targets.json
-// RoomPattern) against. Grid units are the ones the walkable grid, IsWalkable
-// and entity grid positions use.
+// One generated room of the current area (TerrainService::GetAreaRooms), as the host Radar matches its
+// room targets against. Grid units are those of the walkable grid and of entity grid positions.
 struct AreaRoom {
     std::string Name;            // room resource path, UTF-8, e.g.
                                  // "Metadata/Terrain/Gallows/Act1/1_11/Rooms/Ritual_02.arm"
@@ -1085,6 +1129,13 @@ enum class UiMatchKind : int32_t {
     StringId          = PSDK_UI_MATCH_STRING_ID,            // localized display text == text
 };
 
+// What the game's tooltip belongs to (UiService::ReadGameTooltip, PSDK_TOOLTIP_*).
+enum class TooltipKind : int32_t {
+    Other   = PSDK_TOOLTIP_OTHER,     // a skill's support socket, a buff, a button: Element only
+    Item    = PSDK_TOOLTIP_ITEM,      // ItemEntity
+    Passive = PSDK_TOOLTIP_PASSIVE,   // PassiveId, PassiveName
+};
+
 // OverlayService::SetEntityScanFlags bits (PSDK_SCAN_*), OR-combined.
 namespace EntityScan {
 inline constexpr uint32_t IncludeSleeping = PSDK_SCAN_INCLUDE_SLEEPING;  // + sleeping map, decoration ids
@@ -1159,6 +1210,9 @@ struct StashTabList {
     bool IsOpen() const { return Status >= 0; }
 };
 
+// One item of a listing or snapshot. Rarity, ItemLevel, RequiredLevel, IsIdentified, IsCorrupted and
+// CraftedModCount are ALWAYS 0 / false here, which keeps a scan cheap: read them per item with
+// InventoryService::ReadItemRarity / ReadItemMods(Address).
 struct InventoryItem {
     uintptr_t Address = 0;
     int       SlotX = 0;
@@ -1174,9 +1228,9 @@ struct InventoryItem {
     bool      IsCurrency = false;
     int       CraftedModCount = 0;
     std::string Path;          // Metadata/Items/... (ASCII id)
-    // Localized display names in the game client's language, UTF-8 (host 347+;
-    // older hosts turned every non-ASCII character into '?'). An unidentified
-    // unique is named from its art in English (price-database name).
+    // Localized display names in the game client's language, UTF-8 (host 347+). An unidentified
+    // unique is named from its art, in English (the price database's name). UniqueName also holds an
+    // identified rare's random name: a name there is no sign of a unique.
     std::string BaseTypeName;
     std::string UniqueName;
 
@@ -1296,7 +1350,7 @@ struct Inventory {
     int       InventoryId = 0;
     int       TotalBoxesX = 0;
     int       TotalBoxesY = 0;
-    int       ServerRequestCounter = 0;
+    int       ServerRequestCounter = 0;   // the game's change counter of the inventory; 0 on hosts up to desktop 425
     uintptr_t Address = 0;
     InventoryGrid Grid;
     std::vector<InventoryItem> Items;
@@ -1316,22 +1370,19 @@ struct Inventory {
     }
 };
 
-// Supported=false means an older host omitted the optional callback. Ready=false
-// means there is no usable scan yet; an empty Items vector is authoritative only
-// when Ready=true. ScanStamp identifies the actual scan, not this API invocation.
+// Supported == false: a host older than this call. Ready == false: no usable scan yet; an empty Items
+// vector means an empty inventory only with Ready. ScanStamp names the scan, not this call.
 struct InventorySnapshot {
     bool Supported = false;
     bool Ready = false;
     uint64_t ScanStamp = 0;
-    uint64_t AreaChangeCounter = 0; // correlate with the GameSnapshot used by the consumer
+    uint64_t AreaChangeCounter = 0; // the Snapshot::AreaChangeCounter of the area it was read in
     Inventory Value;
 };
 
-// The host-synthesized "currently open Guild Stash tab" inventory (see
-// PSDK_INVENTORY_ID_GUILD_STASH in PluginAbi.h). Present in GetAll()/Get()
-// only while the Guild Stash panel is open; its name is "GuildStash1". Use
-// these to separate guild storage from the player's own stash tabs before
-// depositing/withdrawing.
+// The open Guild Stash tab (PSDK_INVENTORY_ID_GUILD_STASH): in GetAll() / Get() only while the Guild
+// Stash panel is open. Separate guild storage from the player's own stash tabs with these before
+// depositing or withdrawing.
 inline bool IsGuildStashInventoryId(int inventoryId) {
     return inventoryId == PSDK_INVENTORY_ID_GUILD_STASH;
 }
@@ -1345,6 +1396,17 @@ inline bool IsGuildStashInventory(const Inventory& inv) {
 inline bool IsMerchantTabInventoryId(int inventoryId) {
     return inventoryId >= PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST &&
            inventoryId < PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST + PSDK_INVENTORY_ID_MERCHANT_TAB_COUNT;
+}
+
+// The character's own equipment, by the inventory ids of the current game: body armour 2, weapon set 1 in 3 and 4,
+// helmet 5, amulet 6, rings 7 and 8, gloves 9, boots 10, belt 11, flasks and charms 12, weapon set 2 in 15 and 16, the
+// jewels in the passive tree 24. Scan(-1) never reads their items unless they are asked for by id
+// (InventoryService::ScanEquipment).
+inline constexpr int kEquipmentInventoryIds[] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 24 };
+inline constexpr bool IsEquipmentInventoryId(int inventoryId) {
+    for (const int id : kEquipmentInventoryIds)
+        if (id == inventoryId) return true;
+    return false;
 }
 
 // Per-entity component addresses (0 = absent). Pass a non-zero member to the
@@ -1435,7 +1497,7 @@ struct Entity {
     float     ModelBoundsZ = 0;
     std::wstring Path;
     std::wstring PlayerName;
-    std::string  TgtPath;
+    std::string  TgtPath;   // unused: always empty
     int       CurrentHP = 0, MaxHP = 0;
     int       CurrentES = 0, MaxES = 0;
     bool      IsSleeping = false;
@@ -1479,8 +1541,8 @@ struct Entity {
     }
 };
 
-// One frame of world state from GameService::GetSnapshot(). Entities/inventories
-// /buffs are not inline — enumerate them through their services.
+// One frame of world state from GameService::GetSnapshot(), the entity list included. Inventories and
+// buffs come from their services.
 struct Snapshot {
     GameState   State = GameState::NotLoaded;
     std::string CurrentAreaName;
@@ -1560,12 +1622,54 @@ inline Snapshot Snapshot::FromAbi(const SnapshotAbi& a, const HostAbi* abi,
     return s;
 }
 
+// One passive the character has (GameService::ReadCharacterBuild).
+struct CharacterPassive {
+    int  Id = 0;               // PassiveSkills.dat graph id: Path of Building's node id
+    int  WeaponSet = 0;        // 0: both sets; 1-3: taken with the points of that weapon set
+    int  ChoiceId = 0;         // the option picked on it (an attribute, an ascendancy choice, a quest reward), a
+                               // graph id too; 0 = none
+    bool IsJewelSocket = false;
+    bool IsGranted = false;    // given by an item (an anoint, a jewel), not taken with a point
+
+    // Reads a field only when the host's struct holds it whole (its size_bytes).
+    static CharacterPassive FromAbi(const CharacterPassiveAbi& a) {
+        CharacterPassive p;
+        const size_t hostBytes = a.size_bytes;
+        if (hostBytes >= offsetof(CharacterPassiveAbi, id) + sizeof(a.id)) p.Id = a.id;
+        if (hostBytes >= offsetof(CharacterPassiveAbi, weapon_set) + sizeof(a.weapon_set)) p.WeaponSet = a.weapon_set;
+        if (hostBytes >= offsetof(CharacterPassiveAbi, choice_id) + sizeof(a.choice_id)) p.ChoiceId = a.choice_id;
+        if (hostBytes >= offsetof(CharacterPassiveAbi, flags) + sizeof(a.flags)) {
+            p.IsJewelSocket = (a.flags & PSDK_PASSIVE_JEWEL_SOCKET) != 0;
+            p.IsGranted     = (a.flags & PSDK_PASSIVE_GRANTED) != 0;
+        }
+        return p;
+    }
+};
+
+// The character's class, ascendancy, level and passives. Supported == false on a host older than this call.
+// Status: n >= 0 passives (0: a character without any); -1 no character in game, or unreadable at this
+// moment (also the value on an older host); -2 the host cannot read game memory now: ask again later.
+struct CharacterBuild {
+    bool Supported = false;
+    int  Status = -1;
+    int  ClassId = -1;         // Characters.dat IntegerId: 0 Marauder, 1 Witch, 2 Ranger, 3 Duelist, 4 Shadow,
+                               // 5 Templar, 6 Warrior, 7 Sorceress, 8 Huntress, 9 Mercenary, 10 Monk, 11 Druid
+    int  AscendancyId = 0;     // the ascendancy's number within the class (Ascendancy.dat ClassNo), 0 = none;
+                               // Witch: 3 = Lich, 6 = Abyssal Lich
+    int  Level = 0;
+    std::vector<CharacterPassive> Passives;   // by Id
+};
+
 struct ScreenSize {
     float Width = 0;
     float Height = 0;
 };
 
 // World/engine state and the per-frame snapshot. Reached as ctx()->Game.
+//
+// Here and in every service: a call on the HostAbi tail goes through m_host, never m_abi (the service
+// structs are frozen). The tail from get_prices_revision on is optional, so such a call reads its
+// pointer only when the host's size_bytes covers it, and a Has...() / Supported says so to the plugin.
 class GameService {
     const GameServiceAbi* m_abi = nullptr;
     const HostAbi*     m_host = nullptr;
@@ -1575,29 +1679,23 @@ public:
         m_host = host;
     }
 
-    // The optional filter affects only Entities; player/area data is retained.
-    // This is a wrapper-side optimization and requires no new host ABI entry.
+    // With entityType, Entities holds only that type (filtered before any string is copied); everything
+    // else is filled either way.
     Snapshot GetSnapshot(std::optional<EntityType> entityType = std::nullopt) const {
         SnapshotAbi raw{};
         if (m_abi && m_abi->get_snapshot) m_abi->get_snapshot(&raw);
         return Snapshot::FromAbi(raw, m_host, entityType);
     }
 
-    // Cheap area-change counter WITHOUT the per-entity enumeration that
-    // GetSnapshot() does in Snapshot::FromAbi. The host get_snapshot ABI fills
-    // only scalars (+ player/maps/vitals), so a plugin can detect area
-    // transitions every frame without paying the full-snapshot cost. Bumps on
-    // every area load (use it to re-arm per-area work).
+    // Moves on every area load: re-arm per-area work with it. Cheap enough for every frame, as it skips
+    // the entity list of GetSnapshot().
     uint64_t GetAreaChangeCounter() const {
         SnapshotAbi raw{};
         if (m_abi && m_abi->get_snapshot) m_abi->get_snapshot(&raw);
         return raw.area_change_counter;
     }
 
-    // Cheap town/hideout flag WITHOUT the per-entity enumeration that GetSnapshot()
-    // does in Snapshot::FromAbi (same pattern as GetAreaChangeCounter — the raw ABI
-    // fill copies only scalars + player/maps/vitals). Use it to gate map-content
-    // overlays every frame. false when not in game.
+    // Town or hideout, to gate map overlays; false when not in game. As cheap as GetAreaChangeCounter().
     bool IsTownOrHideout() const {
         SnapshotAbi raw{};
         if (m_abi && m_abi->get_snapshot) m_abi->get_snapshot(&raw);
@@ -1625,23 +1723,20 @@ public:
         return s;
     }
 
-    // Character gold counter (the inventory gold amount). 0 when not in game.
-    // Sourced from the host's ServerData snapshot via the HostAbi tail.
+    // Character gold (the inventory gold amount). 0 when not in game.
     int GetGold() const {
         return (m_host && m_host->get_gold) ? m_host->get_gold() : 0;
     }
 
-    // Host Radar -> RuneShape "Show weights on map" toggle. Defaults to TRUE on
-    // hosts that predate the tail function (keeps legacy chip behaviour).
+    // The host's Radar -> RuneShape "Show weights on map" switch; true when the host cannot tell.
     bool RuneshapeWeightsShown() const {
         return !m_host || !m_host->get_runeshape_weights_shown ||
                m_host->get_runeshape_weights_shown() != 0;
     }
 
-    // Raw WorldArea id of the current zone (e.g. "Sanctum_1", "Sanctum_2_Foyer_1").
-    // Carries the Trial-of-the-Sekhemas floor number even when room content is
-    // hidden on the map. Empty on hosts that predate the tail function, off-trial,
-    // or when not in game.
+    // Raw WorldArea id of the current zone ("Sanctum_1", "Sanctum_2_Foyer_1"). It carries the
+    // Trial-of-the-Sekhemas floor number also when room content is hidden on the map. Empty when not in
+    // game.
     std::string GetAreaId() const {
         if (!m_host || !m_host->get_area_id) return std::string();
         char buf[128];
@@ -1649,36 +1744,22 @@ public:
         return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
     }
 
-    // Genesis-tree (Hiveblood) resource counter. Returns true and writes `out`
-    // when the host's pattern-anchored chain resolves; false when not in game,
-    // the chain is broken, or the host predates the tail function (`out`
-    // untouched on false). Routed via the HostAbi TOP-LEVEL pointer
-    // (m_host->get_hiveblood), NOT a GameServiceAbi member (m_abi->) — the
-    // append-only tail keeps GameServiceAbi's layout frozen for already-compiled
-    // plugins (same asymmetry as GetGold / GetAreaId).
+    // Genesis-tree (Hiveblood) resource counter. False (out untouched) when it is not available.
     bool GetHiveblood(int32_t& out) const {
         return m_host && m_host->get_hiveblood && m_host->get_hiveblood(&out) != 0;
     }
 
-    // One rendered area/map modifier line. statRowIndex is the game's runtime
-    // stat key (Stats.dat row index + 1, the numbering EnumerateSkillStats uses);
-    // it moves when a patch inserts Stats.dat rows. statId is the Stats.dat Id
-    // ("map_item_drop_rarity_+%"), a string that stays the same from patch to
-    // patch: match on it. Text and Id come from the same row of the host's
-    // map-mod table, so after a patch that inserts Stats.dat rows both are right
-    // once the host is updated for it. statId is empty on a host older than the
-    // enumerate_area_mods_ex tail.
+    // One rendered area/map modifier line. Match on statId, the Stats.dat Id ("map_item_drop_rarity_+%"),
+    // which stays the same from patch to patch; it is empty on a host without enumerate_area_mods_ex.
+    // statRowIndex is the runtime stat key (Stats.dat row index + 1, as in EnumerateSkillStats) and moves
+    // when a patch inserts rows.
     struct AreaMod { uint32_t statRowIndex = 0; int32_t value = 0; std::string text; std::string statId; };
 
-    // Area/map modifiers — the rendered area-info panel lines ("27% increased
-    // Rarity of Items found in this Area"), in panel order. Empty outside a map
-    // or on a host that predates the tail function. Routed via the HostAbi
-    // top-level pointers (append-only tail; not GameServiceAbi members).
+    // Area/map modifiers: the lines of the in-game area panel ("27% increased Rarity of Items found in
+    // this Area"), in panel order. Empty outside a map.
     std::vector<AreaMod> GetAreaMods() const {
         std::vector<AreaMod> out;
         if (!m_host) return out;
-        // Optional tail with the Stats.dat Id: read the pointer only when the
-        // host's HostAbi covers it, else fall back to the older call below.
         if (m_host->size_bytes >= offsetof(HostAbi, enumerate_area_mods_ex) +
                 sizeof(m_host->enumerate_area_mods_ex) && m_host->enumerate_area_mods_ex) {
             m_host->enumerate_area_mods_ex(
@@ -1701,10 +1782,7 @@ public:
         return out;
     }
 
-    // ---- Optional tail (desktop 365+): stash objects, stash tabs, host automation.
-    // These live on the HostAbi tail, so they are reached through m_host (never
-    // m_abi: GameServiceAbi is frozen), and each pointer is read only when the
-    // host's HostAbi covers it (size_bytes); the Has*() checks say so up front.
+    // Desktop 365+: stash objects, stash tabs, host automation.
 
     bool HasStashObjects() const {
         return m_host && m_host->size_bytes >= offsetof(HostAbi, enumerate_stash_objects) +
@@ -1760,15 +1838,50 @@ public:
 
     // True while host automation drives the game's input (crafting, which also
     // suppresses plugin inventory scans; memory-mode trade and Manual Buy; the
-    // auto-stash trip; trade recovery; the lobby auto-login): a plugin that drives
-    // input should hold still. False on a host older than this call.
+    // auto-stash trip; trade recovery; the lobby auto-login; the Currency Exchange in
+    // Memory mode, only during each click or key of an order): a plugin that drives
+    // input should hold still, and during a run of the exchange (Exchange.GetStatus())
+    // for as long as it can: every input of yours makes the run wait ten seconds.
+    // False on a host older than this call.
     bool IsHostAutomationActive() const {
         return HasHostAutomationFlag() && m_host->get_host_automation_active() != 0;
     }
+
+    // Desktop 438+: the character's class and passives, read from the game on each call.
+
+    bool HasCharacterBuild() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, enumerate_character_passives) +
+                   sizeof(m_host->enumerate_character_passives) && m_host->enumerate_character_passives;
+    }
+
+    // The passives the character has now, whether the tree is open or not (see CharacterBuild). Ask about twice
+    // a second, not every frame. Two things are not in the list: the class's start, and the expansion passives
+    // the game allocates by itself.
+    CharacterBuild ReadCharacterBuild() const {
+        CharacterBuild result;
+        if (!HasCharacterBuild()) return result;
+        result.Supported = true;
+        CharacterBuildAbi build{};
+        build.size_bytes = static_cast<uint32_t>(sizeof(build));
+        result.Status = m_host->enumerate_character_passives(&build,
+            [](const CharacterPassiveAbi* p, void* ud) -> int32_t {
+                if (p) static_cast<std::vector<CharacterPassive>*>(ud)->push_back(CharacterPassive::FromAbi(*p));
+                return 1;
+            }, &result.Passives);
+        if (result.Status < 0) {
+            result.Passives.clear();
+            return result;
+        }
+        result.ClassId      = build.class_id;
+        result.AscendancyId = build.ascendancy_id;
+        result.Level        = build.level;
+        return result;
+    }
 };
 
-// Enumerate / look up entities; Watch() keeps a component map fresh across
-// frames. Reached as ctx()->Entities.
+// Enumerate / look up entities. Watch() only marks an id until the game detaches: IsWatched() then says
+// whether that entity has been seen in the area. GetWatchedComponents() answers for every entity of the
+// current list, watched or not. Reached as ctx()->Entities.
 class EntitiesService {
     const EntitiesServiceAbi* m_abi = nullptr;
     const HostAbi*         m_host = nullptr;
@@ -1961,8 +2074,8 @@ public:
         return {};
     }
 
-    // Movement route as grid waypoints. Pass the ENTITY address (Entity::Address),
-    // not a component address; empty if the unit isn't moving / not in the snapshot.
+    // Movement route as grid waypoints. Pass the ENTITY address (Entity::Address), not a component
+    // address; empty when the unit is not moving or not in the current entity list.
     std::vector<PathNode> ReadPathfinding(uintptr_t entityAddr) const {
         std::vector<PathNode> out;
         if (!m_host || !m_host->read_pathfinding || entityAddr == 0) return out;
@@ -2015,13 +2128,9 @@ public:
         return out;
     }
 
-    // Like EnumerateBuffs, but duplicate-named status effects are aggregated
-    // into ONE Buff whose Charges is the summed stack count, matching the
-    // in-game charge-stack icon. Example: Chayula breach charges are stored as
-    // N separate StatusEffect instances of Charges=1 — EnumerateBuffs returns N
-    // rows of "1", while this returns one row of "N". Single-instance buffs
-    // (power/frenzy charges) are identical to EnumerateBuffs. Returns empty if
-    // the host predates this API (it lives on the HostAbi tail; null-checked).
+    // EnumerateBuffs with effects of the same name merged into ONE Buff whose Charges is the count of
+    // the in-game icon. Chayula breach charges, for example, are N instances of Charges 1: EnumerateBuffs
+    // returns N rows, this one row of N. A buff with one instance reads the same either way.
     std::vector<Buff> EnumerateAggregatedBuffs(uintptr_t buffsAddr) const {
         std::vector<Buff> out;
         if (!m_host || !m_host->enumerate_buffs_aggregated) return out;
@@ -2052,27 +2161,22 @@ public:
         return out;
     }
 
-    // One evaluated skill stat (EnumerateSkillStats). StatId is the Stats.dat
-    // ROW INDEX + 1 (the game's runtime stat key — 0 is the "no stat"
-    // sentinel), ascending within a set. Values are raw int32; many are x100
-    // fixed-point. Useful runtime ids: 691 = attacks/s*100, 692 = DPS*100,
-    // 695 = casts/s*100, 1982/1983 = avg damage per hit/use *100, 694 = base
-    // cast time ms, 2079 = "shows average damage instead of DPS" flag.
+    // One evaluated skill stat (EnumerateSkillStats). StatId is the game's runtime stat key, the
+    // Stats.dat ROW INDEX + 1, ascending within a set; it moves with the game's Stats table, so match it
+    // by Stats.dat Id. Values are raw int32, many x100 fixed-point. Useful ids on PoE2 1.0: 690 =
+    // attacks/s*100, 691 = DPS*100, 694 = casts/s*100, 1964/1965 = average damage per hit/use*100, 693 =
+    // base cast time ms, 2062 = "shows average damage instead of DPS" flag.
     struct SkillStatEntry {
         int SetIndex = 0;   // groups pairs into the skill's stat sets (emission order)
         int StatId   = 0;
         int Value    = 0;
     };
 
-    // Evaluated per-skill stat sets for ONE active skill. Pass
-    // ActiveSkill::SkillDetailsAddr from an EnumerateActiveSkills result of the
-    // SAME frame (skill addresses go stale across frames/area changes; a stale
-    // address safely returns empty). Works for any actor's skills — including
-    // minions, whose combat blocks carry real aps/dps values. NOTE: the
-    // DPS-family stats are VIRTUAL (engine compute callbacks) — they appear
-    // only where the game itself evaluated them (the character-sheet-selected
-    // skill, minion combat stats); absence means "not evaluated", not zero.
-    // Returns empty if the host predates this API (HostAbi tail; null-checked).
+    // The evaluated stat sets of ONE active skill of any actor, minions included. Pass
+    // ActiveSkill::SkillDetailsAddr of an EnumerateActiveSkills result of the SAME frame (it goes stale
+    // across frames and areas; a stale one returns empty). The game computes the DPS family only where it
+    // shows it (the skill selected on the character sheet, minion combat stats): absence means "not
+    // evaluated", not zero.
     std::vector<SkillStatEntry> EnumerateSkillStats(uintptr_t skillDetailsAddr) const {
         std::vector<SkillStatEntry> out;
         if (!m_host || !m_host->enumerate_skill_stats) return out;
@@ -2086,10 +2190,11 @@ public:
     }
 
     struct StatEntry {
-        int        Key = 0;
-        int        Value = 0;
+        int        Key = 0;        // Stats.dat row + 1
+        int        Value = 0;      // the finished total
         StatSource Source = StatSource::Items;
     };
+    // A player's stats are only those the weapon set in hand changes: a missing one is not known (PsdkStatSource).
     std::vector<StatEntry> EnumerateStats(uintptr_t statsAddr) const {
         std::vector<StatEntry> out;
         if (!m_abi || !m_abi->enumerate_stats) return out;
@@ -2124,11 +2229,8 @@ public:
         return out;
     }
 
-    // Enumerate a monster's rolled mods from its ObjectMagicProperties
-    // component address (Entity::Components.OMP). Lets a plugin identify a
-    // monster's modifiers the instant it spawns — before any related buff is
-    // applied. Empty if the unit has no OMP component / no mods. Match on
-    // MonsterMod::Id (most stable), Metadata, or Hash16/Hash32.
+    // A monster's mods from its ObjectMagicProperties component (Entity::Components.OMP), readable the
+    // moment it spawns, before any buff they cause. Empty without that component or without mods.
     std::vector<MonsterMod> EnumerateMonsterMods(uintptr_t ompAddr) const {
         std::vector<MonsterMod> out;
         if (!m_host || !m_host->enumerate_monster_mods || ompAddr == 0) return out;
@@ -2191,12 +2293,8 @@ public:
         return c.Valid && c.IsOpened;
     }
 
-    // Read a ground effect from a VisibleServerGroundEffect entity. Pass the
-    // ENTITY address (Entity::Address), NOT a component address — the host
-    // resolves the "GroundEffect" component itself (it is not in the per-entity
-    // component-address table). Returns an invalid GroundEffect if the entity has
-    // no GroundEffect component, or if the host predates this API (it lives on
-    // the HostAbi tail and is null-checked). Distinguish effects via TypeId, e.g.
+    // Pass the ENTITY address (Entity::Address) of a VisibleServerGroundEffect, NOT a component address:
+    // the component is not in ComponentAddresses. Invalid when the entity has none. TypeId is e.g.
     // "ShockedGround" / "IgnitedGround" / "CausticCloud" / "ChilledGround".
     GroundEffect ReadGroundEffect(uintptr_t entityAddr) const {
         if (m_host && m_host->read_ground_effect && entityAddr != 0) {
@@ -2208,8 +2306,7 @@ public:
     }
 };
 
-// Inventories, their items, and item-detail lookups. Reached as ctx()->Inventory.
-// Item base defensive values (base, not the computed tooltip total).
+// Base defensive values of an item, not the computed tooltip total.
 struct ItemBaseStats {
     bool Valid = false;
     int Armour = 0, Evasion = 0, EnergyShield = 0, Ward = 0;
@@ -2270,6 +2367,124 @@ struct GrantedSkillList {
     std::vector<GrantedSkill> Skills;
 };
 
+// One offer of the Well of Souls window (InventoryService::ReadUnveilOptions). Key an offer by
+// Index (and Hash32), never by an address.
+struct UnveilOption {
+    int         Index = -1;          // the game's option number, 0-based, in display order
+    bool        Selected = false;    // the offer the player clicked (Confirm not pressed yet)
+    int         GenerationType = 0;  // 1 prefix, 2 suffix or 3 (Mods.dat GenerationType 3); a mod
+                                     // of any other type makes the whole call -1
+    int         Level = 0;           // Mods.dat Level of the row
+    uint32_t    Hash32 = 0;          // Mods.dat HASH32
+    int         Tier = 0;            // 1 = best for the slot item's class (the number the game's
+                                     // advanced tooltip shows); 0 = no tier known
+    int         TierCount = 0;       // tiers of this mod for that class; 0 when Tier is 0
+    std::vector<int32_t> Values;     // the rolled raw stat values in the mod's stat order (as
+                                     // ReadItemMods gives an item's mods)
+    uintptr_t   ItemEntity = 0;      // the item in the slot (the inventory named "Unveiling1");
+                                     // 0 when unreadable
+    std::string Id;                  // Mods.dat Id
+    std::string AffixName;           // the affix name in the game's language, UTF-8
+
+    // Reads a field only when the host's struct holds it whole (its size_bytes): the fields past
+    // an older host's struct keep their defaults.
+    static UnveilOption FromAbi(const UnveilOptionAbi& a) {
+        UnveilOption o;
+        const size_t hostBytes = a.size_bytes;
+        if (hostBytes >= offsetof(UnveilOptionAbi, index) + sizeof(a.index)) o.Index = a.index;
+        if (hostBytes >= offsetof(UnveilOptionAbi, selected) + sizeof(a.selected)) o.Selected = a.selected != 0;
+        if (hostBytes >= offsetof(UnveilOptionAbi, generation_type) + sizeof(a.generation_type))
+            o.GenerationType = a.generation_type;
+        if (hostBytes >= offsetof(UnveilOptionAbi, level) + sizeof(a.level)) o.Level = a.level;
+        if (hostBytes >= offsetof(UnveilOptionAbi, hash32) + sizeof(a.hash32)) o.Hash32 = a.hash32;
+        if (hostBytes >= offsetof(UnveilOptionAbi, tier) + sizeof(a.tier)) o.Tier = a.tier;
+        if (hostBytes >= offsetof(UnveilOptionAbi, tier_count) + sizeof(a.tier_count)) o.TierCount = a.tier_count;
+        if (hostBytes >= offsetof(UnveilOptionAbi, value_count) + sizeof(a.value_count) &&
+            hostBytes >= offsetof(UnveilOptionAbi, values) + sizeof(a.values)) {
+            constexpr int32_t kMaxValues = static_cast<int32_t>(sizeof(UnveilOptionAbi::values) / sizeof(int32_t));
+            const int32_t n = a.value_count < 0 ? 0 : (a.value_count > kMaxValues ? kMaxValues : a.value_count);
+            o.Values.assign(a.values, a.values + n);
+        }
+        if (hostBytes >= offsetof(UnveilOptionAbi, item_entity) + sizeof(a.item_entity)) o.ItemEntity = a.item_entity;
+        if (hostBytes >= offsetof(UnveilOptionAbi, id) + sizeof(a.id) && a.id) o.Id = a.id;
+        if (hostBytes >= offsetof(UnveilOptionAbi, affix_name) + sizeof(a.affix_name) && a.affix_name)
+            o.AffixName = a.affix_name;
+        return o;
+    }
+};
+
+// The offers the Well of Souls window shows. Supported == false on a host older than this call.
+// Status: n >= 0 offers (Options holds them, in the game's option order; 0 = none on screen: the
+// window closed, or not revealed yet); -1 unreadable (also the value on an older host); -2 the
+// host cannot read game memory now: ask again later.
+struct UnveilOptionList {
+    bool Supported = false;
+    int  Status = -1;
+    std::vector<UnveilOption> Options;
+};
+
+// What stands in one socket of an item (InventoryService::ReadItemDetails): a rune, a soul core or a jewel; in a skill
+// gem's socket a support gem or another skill gem.
+struct SocketedItem {
+    int         Socket = 0;   // 0-based; empty sockets are left out
+    uintptr_t   Entity = 0;   // its own entity: ReadItemDetails and ReadItemMods take it
+    std::string Path;         // its metadata path; compare case-insensitively
+    std::string Name;         // its base type in the game's language, UTF-8
+
+    static SocketedItem FromAbi(const SocketedItemAbi& a) {
+        SocketedItem s;
+        s.Socket = a.socket;
+        s.Entity = a.entity;
+        s.Path   = a.path ? a.path : "";
+        s.Name   = a.name ? a.name : "";
+        return s;
+    }
+};
+
+// An item's quality, sockets and gem level. Supported == false on a host older than this call. Status: 1 read whole;
+// -1 unreadable (no item at the address, or the game is updating it; also the value on an older host); -2 the host
+// cannot read game memory now: ask again later. The other fields are filled only with Status 1.
+struct ItemDetails {
+    bool Supported = false;
+    int  Status = -1;
+    bool HasQuality = false;   // the item states a quality of its own (0 % included). Amulets, rings and belts do not:
+                               // theirs is not known, which is not 0 %
+    int  Quality = -1;         // percent; -1 without HasQuality
+    bool HasSockets = false;   // the item can have sockets (SocketCount may be 0)
+    int  SocketCount = 0;      // empty sockets included
+    int  GemLevel = 0;         // a gem's own level (1-40), without what gear and passives add; 0 = no gem; -1 = a gem
+                               // whose level is not known
+    std::vector<SocketedItem> Socketed;   // the filled sockets, in socket order
+};
+
+// A gem and what stands in its sockets.
+struct GemInfo {
+    uintptr_t   Entity = 0;        // changes whenever the game re-sends the gem
+    std::string Path;              // metadata path; compare case-insensitively
+    std::string Name;              // in the game's language, UTF-8
+    int         Level = -1;        // the gem's own level (1-40), without what gear and passives add; -1 = not known
+    int         Quality = -1;      // percent; -1 = not known
+    int         SocketCount = 0;   // empty sockets included
+    int         Socket = -1;       // the socket it stands in; -1 for a gem that is not in another one
+    std::vector<GemInfo> Sockets;  // its supports; or a skill gem, with supports of its own
+};
+
+// One of the character's skill gems (InventoryService::ReadSkillGems).
+struct SkillGem : GemInfo {
+    bool Ascendancy = false;   // a skill of the ascendancy, not a gem the player put in
+    int  Slot = 0;             // its place among those, 0-based
+};
+
+// Supported == false on a host older than this call. Status: n >= 0 gems (Gems holds them, the ascendancy's last);
+// -1 unreadable now, or no character in the game (also the value on an older host); -2 the host cannot read game memory
+// now. Never a part of the gems: with a negative Status the list is empty, ask again later.
+struct SkillGemList {
+    bool Supported = false;
+    int  Status = -1;
+    std::vector<SkillGem> Gems;
+};
+
+// Inventories, their items, and item-detail lookups. Reached as ctx()->Inventory.
 class InventoryService {
     const InventoryServiceAbi* m_abi = nullptr;
     const HostAbi*          m_host = nullptr;
@@ -2286,17 +2501,24 @@ public:
     // THE way to refresh the merchant-shop tabs: call it every 250-1000 ms while you read them.
     // Scan(PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST) tells the host a plugin wants the merchant tabs,
     // then Scan(-1) reads every loaded tab. A Scan(id) of one merchant id reads only that tab, and
-    // the other tabs drop out within 5 s; two scans in the same frame replace each other (the
-    // host keeps one pending scan request).
+    // the other tabs drop out within 5 s; on hosts before desktop 426 two scans in the same frame
+    // replace each other (those keep one pending scan request).
     void ScanMerchantTabs() const {
         Scan(PSDK_INVENTORY_ID_MERCHANT_TAB_FIRST);
         Scan(-1);
     }
 
+    // Asks for the items of everything the character wears (kEquipmentInventoryIds): each id, then a full scan, which
+    // reads them all in one pass. A frame or two later take each one with ReadSnapshot. Every call costs the host a
+    // walk of the game's UI: once a second at most, and better only when something changed. A host before desktop 426
+    // keeps one pending request and reads no gear for this call: there Scan one id and read it before the next.
+    void ScanEquipment() const {
+        for (const int id : kEquipmentInventoryIds) Scan(id);
+        Scan(-1);
+    }
+
     InventorySnapshot ReadSnapshot(int inventoryId) const {
         InventorySnapshot result;
-        // Do not inspect the tail pointer until its complete byte extent is
-        // present: an older plugin host may end immediately before this field.
         if (!m_host || m_host->size_bytes < offsetof(HostAbi, read_inventory_snapshot) +
                 sizeof(m_host->read_inventory_snapshot) || !m_host->read_inventory_snapshot)
             return result;
@@ -2309,8 +2531,7 @@ public:
             [](const InventoryItemAbi* item, void* userdata) -> int32_t {
                 auto* state = static_cast<Ctx*>(userdata);
                 if (!item) return 0;
-                // Copy strings synchronously while the host retains the exact
-                // publication that owns these item handles.
+                // Copy the strings now: they are valid during this callback only.
                 state->items.push_back(InventoryItem::FromAbi(*item, state->host));
                 return 1;
             }, &callback);
@@ -2366,6 +2587,8 @@ public:
         return out;
     }
 
+    // The pointer is valid until this thread's next GetName call: use it at once or copy it into a
+    // std::string.
     const char* GetName(int inventoryId) const {
         return (m_abi && m_abi->get_name) ? m_abi->get_name(inventoryId) : "";
     }
@@ -2381,32 +2604,31 @@ public:
     // Localized base type / unique name as UTF-8 (host 347+), like InventoryItem.
     std::string ReadItemBaseTypeName(uintptr_t entityAddr) const {
         if (!m_abi || !m_abi->read_item_base_type_name) return {};
-        size_t needed = m_abi->read_item_base_type_name(entityAddr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::string s;
-        s.resize(needed - 1);
-        m_abi->read_item_base_type_name(entityAddr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<char>([&](char* buf, size_t size) {
+            return m_abi->read_item_base_type_name(entityAddr, buf, size);
+        });
     }
 
     std::string ReadItemUniqueName(uintptr_t entityAddr) const {
         if (!m_abi || !m_abi->read_item_unique_name) return {};
-        size_t needed = m_abi->read_item_unique_name(entityAddr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::string s;
-        s.resize(needed - 1);
-        m_abi->read_item_unique_name(entityAddr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<char>([&](char* buf, size_t size) {
+            return m_abi->read_item_unique_name(entityAddr, buf, size);
+        });
     }
 
     std::string ReadItemPath(uintptr_t entityAddr) const {
         if (!m_abi || !m_abi->read_item_path) return {};
-        size_t needed = m_abi->read_item_path(entityAddr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::string s;
-        s.resize(needed - 1);
-        m_abi->read_item_path(entityAddr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<char>([&](char* buf, size_t size) {
+            return m_abi->read_item_path(entityAddr, buf, size);
+        });
+    }
+
+    // Whether ReadItemMods fills Mod::Values and Mod::StatKeys (desktop 438+).
+    bool HasAllModValues() const {
+        return m_host &&
+               m_host->size_bytes >= offsetof(HostAbi, enumerate_item_mods_ex) +
+                   sizeof(m_host->enumerate_item_mods_ex) &&
+               m_host->enumerate_item_mods_ex;
     }
 
     ItemMods ReadItemMods(uintptr_t entityAddr) const {
@@ -2426,32 +2648,22 @@ public:
         im.IsSynthesised   = s.is_synthesised != 0;
         im.Valid           = s.valid != 0;
 
-        if (m_abi->enumerate_item_mods_by_entity) {
+        if (HasAllModValues()) {
+            m_host->enumerate_item_mods_ex(entityAddr,
+                [](const ItemModExAbi* mod, void* ud) -> int32_t {
+                    // Every host with this call fills the struct at least up to stat_keys. Copy the strings now: they
+                    // are valid during this callback only.
+                    constexpr size_t kFilled = offsetof(ItemModExAbi, stat_keys) + sizeof(ItemModExAbi::stat_keys);
+                    if (mod && mod->size_bytes >= kFilled) static_cast<ItemMods*>(ud)->Add(Mod::FromAbi(*mod));
+                    return 1;
+                }, &im);
+        } else if (m_abi->enumerate_item_mods_by_entity) {
             struct Ctx { ItemMods* out; const HostAbi* host; };
             Ctx c{ &im, m_host };
             m_abi->enumerate_item_mods_by_entity(entityAddr,
                 [](const ModAbi* mod, PsdkModKind kind, void* ud) -> int32_t {
                     auto* p = static_cast<Ctx*>(ud);
-                    Mod m = Mod::FromAbi(*mod, static_cast<ModKind>(kind), p->host);
-                    switch (kind) {
-                        case PSDK_MOD_KIND_IMPLICIT:
-                            p->out->ImplicitMods.push_back(std::move(m));
-                            break;
-                        case PSDK_MOD_KIND_EXPLICIT:
-                            p->out->ExplicitMods.push_back(std::move(m));
-                            break;
-                        case PSDK_MOD_KIND_ENCHANT:
-                            p->out->EnchantMods.push_back(std::move(m));
-                            break;
-                        case PSDK_MOD_KIND_HELLSCAPE:
-                            p->out->HellscapeMods.push_back(std::move(m));
-                            break;
-                        case PSDK_MOD_KIND_CRUCIBLE:
-                            p->out->CrucibleMods.push_back(std::move(m));
-                            break;
-                        default:
-                            break;
-                    }
+                    p->out->Add(Mod::FromAbi(*mod, static_cast<ModKind>(kind), p->host));
                     return 1;
                 },
                 &c);
@@ -2459,35 +2671,27 @@ public:
         return im;
     }
 
-    // In-game-style text for a stat key + value(s) via the host .csd formatter
-    // (the same formatting the Debug panel uses), in English. Empty if unavailable.
+    // In-game-style English text for a stat key + value(s) (the host's .csd stat descriptions). Empty
+    // when there is none, also while the host is still loading them.
     std::string FormatStat(const std::string& statKey, float v0, float v1 = 0.0f) const {
         if (!m_host || !m_host->format_stat_description) return {};
-        char buf[256];
+        char buf[2048];   // as FormatStatLocalized: the host cuts a longer text
         int32_t n = m_host->format_stat_description(statKey.c_str(), v0, v1, buf,
                                                     static_cast<int32_t>(sizeof(buf)));
         return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
     }
 
-    // FormatStat in a named GAME language, as UTF-8: the words the game client
-    // shows in that language (the host's stat_descriptions.csd `lang` blocks).
-    // `language`: "English", "French", "German", "Portuguese", "Russian", "Thai",
-    // "Traditional Chinese", "Simplified Chinese", "Spanish", "Korean", "Japanese"
-    // (any case) or a short code ("ko", "ru", "zh-CN", "zh-TW", "pt-BR", ...);
-    // nullptr / "" / "English" give FormatStat's text. Empty with *pending = true
-    // while the host is still loading the text (its .csd set, or that language,
-    // parsed in the background on first use): ask again on a later frame and do
-    // not cache that result. Empty with *pending = false: no text - an unknown
-    // language or stat, a host whose .csd set failed to load, a non-English
-    // language on a host older than desktop 347, or (older host, English) the
-    // .csd set still loading there. A stat without a translation keeps its
-    // English text; a host that cannot build the language's table at all answers
-    // every stat in English.
+    // FormatStat in a named GAME language, UTF-8: the words the game client shows in that language.
+    // `language`: "English", "French", "German", "Portuguese", "Russian", "Thai", "Traditional Chinese",
+    // "Simplified Chinese", "Spanish", "Korean", "Japanese" (any case) or a short code ("ko", "ru",
+    // "zh-CN", "zh-TW", "pt-BR", ...); nullptr / "" is English. Empty with *pending = true while the host
+    // is still loading the text (parsed in the background on first use): ask again on a later frame and
+    // do not cache that result. Empty with *pending = false: no text (an unknown language or stat, a
+    // failed .csd load, a host older than desktop 347 for anything but English). A stat without a
+    // translation keeps its English text.
     std::string FormatStatLocalized(const std::string& statKey, float v0, float v1,
                                     const char* language, bool* pending = nullptr) const {
         if (pending) *pending = false;
-        // Tail function: read the pointer only when the host's HostAbi covers it.
-        // Routed through m_host (HostAbi tail), not m_abi (InventoryServiceAbi).
         if (!m_host || m_host->size_bytes < offsetof(HostAbi, format_stat_description_lang) +
                 sizeof(m_host->format_stat_description_lang) ||
                 !m_host->format_stat_description_lang) {
@@ -2514,7 +2718,6 @@ public:
         return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
     }
 
-    // Base defensive values for an item (base, not the computed tooltip total).
     ItemBaseStats ReadItemBaseStats(uintptr_t entityAddr) const {
         ItemBaseStats r;
         if (!m_host || !m_host->read_item_base_stats) return r;
@@ -2526,25 +2729,27 @@ public:
         return r;
     }
 
-    // Aggregated stats (StatsFromMods) as {statId, value} pairs (waystone
-    // Item Rarity/Pack Size/etc. + every aggregated stat).
+    // Aggregated stats (StatsFromMods) as {statId, value} pairs: a waystone's item rarity, pack size, etc.
     std::vector<std::pair<int, int>> ReadItemAggregatedStats(uintptr_t entityAddr) const {
         std::vector<std::pair<int, int>> out;
         if (!m_host || !m_host->read_item_aggregated_stats) return out;
-        int32_t buf[128];
-        int32_t count = m_host->read_item_aggregated_stats(entityAddr, buf, 64);
-        int32_t n = (count < 64) ? count : 64;
-        for (int32_t i = 0; i < n; ++i)
-            out.emplace_back(buf[2 * i], buf[2 * i + 1]);
+        // Room for far more than an item holds (some dozens), so one call reads any item whole. The
+        // answer is the list's own count: a larger one is no item's list but what an older host makes
+        // of an address that is no item any more (up to millions of pairs). Never follow it.
+        constexpr int32_t kMaxPairs = 1024;
+        int32_t pairs[2 * kMaxPairs];   // not zeroed: only what the host wrote is read
+        const int32_t count = m_host->read_item_aggregated_stats(entityAddr, pairs, kMaxPairs);
+        if (count <= 0 || count > kMaxPairs) return out;
+        out.reserve(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i)
+            out.emplace_back(pairs[2 * i], pairs[2 * i + 1]);
         return out;
     }
 
-    // ---- Optional tail (desktop 395+): an item's shop listing and the skills it grants.
-    // Routed through m_host (HostAbi tail), never m_abi (InventoryServiceAbi is frozen), and each
-    // pointer is read only when the host's HostAbi covers it; Has*() say so up front. `item` is an
-    // item's Address from a scan of the last second: the game replaces a listed item's entity
-    // whenever its listing changes, so key a listing by inventory id + SlotX/SlotY + Path, never
-    // by Address, and never keep an Address. Each call reads the game anew (nothing is cached).
+    // Desktop 395+: an item's shop listing and the skills it grants, read from the game on each call.
+    // `item` is an item's Address from a scan of the last second: the game replaces a listed item's
+    // entity whenever its listing changes, so never keep an Address and key a listing by inventory id +
+    // SlotX/SlotY + Path.
 
     bool HasItemListing() const {
         return m_host && m_host->size_bytes >= offsetof(HostAbi, read_item_listing) + sizeof(m_host->read_item_listing) &&
@@ -2623,7 +2828,134 @@ public:
         return result;
     }
 
+    // Desktop 396+: the offers of the Well of Souls window, read from the game on each call. They are
+    // there only while the window shows them (after Reveal; during the reveal animation they appear one
+    // by one): poll a few times a second at most while the window is open. The slot item: any offer's
+    // ItemEntity, or the inventory named "Unveiling1".
+
+    bool HasUnveilOptions() const {
+        return m_host &&
+               m_host->size_bytes >= offsetof(HostAbi, enumerate_unveil_options) +
+                   sizeof(m_host->enumerate_unveil_options) &&
+               m_host->enumerate_unveil_options;
+    }
+
+    // The offers on screen (see UnveilOptionList), each with its Mods.dat row, rolled values and
+    // its tier for the slot item's class.
+    UnveilOptionList ReadUnveilOptions() const {
+        UnveilOptionList result;
+        if (!HasUnveilOptions()) return result;
+        result.Supported = true;
+        result.Status = m_host->enumerate_unveil_options(
+            [](const UnveilOptionAbi* o, void* ud) -> int32_t {
+                // Copy the strings now: they are valid during this callback only.
+                if (o) static_cast<std::vector<UnveilOption>*>(ud)->push_back(UnveilOption::FromAbi(*o));
+                return 1;
+            }, &result.Options);
+        if (result.Status < 0) result.Options.clear();
+        return result;
+    }
+
+    // Desktop 438+: quality, sockets and skill gems, read from the game on each call.
+
+    bool HasItemDetails() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, read_item_details) + sizeof(m_host->read_item_details) &&
+               m_host->read_item_details;
+    }
+
+    // The item's quality, its sockets with what stands in them, and a gem's level (see ItemDetails). `item` as in
+    // ReadItemListing: an Address read in the last second.
+    ItemDetails ReadItemDetails(uintptr_t item) const {
+        ItemDetails result;
+        if (!HasItemDetails()) return result;
+        result.Supported = true;
+        ItemDetailsAbi abi{};
+        abi.size_bytes = static_cast<uint32_t>(sizeof(ItemDetailsAbi));
+        std::vector<SocketedItem> socketed;
+        const int32_t status = m_host->read_item_details(item, &abi,
+            [](const SocketedItemAbi* s, void* ud) -> int32_t {
+                // Copy the strings now: they are valid during this callback only.
+                if (s) static_cast<std::vector<SocketedItem>*>(ud)->push_back(SocketedItem::FromAbi(*s));
+                return 1;
+            }, &socketed);
+        // The host answers 1 for a walk that a fault cut short too: fewer items than it counted are no whole answer.
+        const bool whole = status == 1 && socketed.size() == static_cast<size_t>(abi.socketed_count);
+        result.Status = whole ? 1 : (status == -2 ? -2 : -1);
+        if (!whole) return result;
+        result.HasQuality  = (abi.flags & PSDK_ITEM_HAS_QUALITY) != 0;
+        result.Quality     = result.HasQuality ? abi.quality : -1;
+        result.HasSockets  = (abi.flags & PSDK_ITEM_HAS_SOCKETS) != 0;
+        result.SocketCount = abi.socket_count;
+        result.GemLevel    = abi.gem_level;
+        result.Socketed    = std::move(socketed);
+        return result;
+    }
+
+    bool HasSkillGems() const {
+        return HasItemDetails() &&
+               m_host->size_bytes >= offsetof(HostAbi, enumerate_skill_gems) + sizeof(m_host->enumerate_skill_gems) &&
+               m_host->enumerate_skill_gems;
+    }
+
+    // The character's skill gems with their supports (see SkillGemList); not the skills that gear grants
+    // (ReadItemGrantedSkills). It reads every gem and every support: once a second at most, better from a thread of your
+    // own, and never keep an Entity.
+    SkillGemList ReadSkillGems() const {
+        SkillGemList result;
+        if (!HasSkillGems()) return result;
+        result.Supported = true;
+        std::vector<SkillGem> gems;
+        result.Status = m_host->enumerate_skill_gems(
+            [](const SkillGemAbi* g, void* ud) -> int32_t {
+                if (!g) return 1;
+                SkillGem gem;
+                gem.Entity      = g->gem_entity;
+                gem.Path        = g->path ? g->path : "";
+                gem.Name        = g->name ? g->name : "";
+                gem.Level       = g->level;
+                gem.Quality     = g->quality;
+                gem.SocketCount = g->socket_count;
+                gem.Ascendancy  = g->place == PSDK_GEM_PLACE_ASCENDANCY;
+                gem.Slot        = g->slot;
+                static_cast<std::vector<SkillGem>*>(ud)->push_back(std::move(gem));
+                return 1;
+            }, &gems);
+        if (result.Status < 0) return result;
+        for (SkillGem& gem : gems) {
+            if (gem.SocketCount == 0) continue;
+            // Depth 2: the supports, and those of a skill gem that stands among them.
+            const int status = ReadGemSockets(gem, ReadItemDetails(gem.Entity), 2);
+            if (status == 1) continue;
+            result.Status = status;   // the gem changed since it was listed
+            return result;
+        }
+        result.Gems = std::move(gems);
+        return result;
+    }
+
 private:
+    // `details`: what was just read of `gem`. Fills gem.Sockets, `depth` levels of them; 1, or the Status of the read that
+    // failed.
+    int ReadGemSockets(GemInfo& gem, const ItemDetails& details, int depth) const {
+        if (details.Status != 1) return details.Status;
+        gem.SocketCount = details.SocketCount;
+        if (depth == 0) return 1;
+        for (const SocketedItem& socketed : details.Socketed) {
+            const ItemDetails read = ReadItemDetails(socketed.Entity);
+            GemInfo inner;
+            inner.Entity  = socketed.Entity;
+            inner.Path    = socketed.Path;
+            inner.Name    = socketed.Name;
+            inner.Level   = read.GemLevel == 0 ? -1 : read.GemLevel;
+            inner.Quality = read.Quality;
+            inner.Socket  = socketed.Socket;
+            const int status = ReadGemSockets(inner, read, depth - 1);
+            if (status != 1) return status;
+            gem.Sockets.push_back(std::move(inner));
+        }
+        return 1;
+    }
+
     // The NUL-terminated text in buf (at most size - 1 bytes when no NUL is found).
     static std::string TextBeforeNul(const char* buf, size_t size) {
         size_t n = 0;
@@ -2682,22 +3014,12 @@ public:
 
     std::string GetStringId(uintptr_t addr) const {
         if (!m_abi || !m_abi->get_string_id) return {};
-        size_t needed = m_abi->get_string_id(addr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::string s;
-        s.resize(needed - 1);
-        m_abi->get_string_id(addr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<char>([&](char* buf, size_t size) { return m_abi->get_string_id(addr, buf, size); });
     }
 
     std::string GetText(uintptr_t addr) const {
         if (!m_abi || !m_abi->get_text) return {};
-        size_t needed = m_abi->get_text(addr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::string s;
-        s.resize(needed - 1);
-        m_abi->get_text(addr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<char>([&](char* buf, size_t size) { return m_abi->get_text(addr, buf, size); });
     }
 
     bool ComputeScreenRect(uintptr_t addr, float& x, float& y, float& w, float& h) const {
@@ -2707,12 +3029,9 @@ public:
 
     struct ScreenRect { float x = 0, y = 0, w = 0, h = 0; bool ok = false; };
 
-    // Batch variant of ComputeScreenRect. Returns one ScreenRect per input addr
-    // (same order). Empty / all-not-ok if the host is too old to provide it.
+    // ComputeScreenRect for many elements in one call: one ScreenRect per address, in the same order.
     std::vector<ScreenRect> ComputeScreenRects(const std::vector<uintptr_t>& addrs) const {
         std::vector<ScreenRect> out(addrs.size());
-        // compute_screen_rects lives on the HostAbi tail (see PluginAbi.h), so it
-        // is reached through m_host, not m_abi. Old hosts leave it null -> all not-ok.
         if (!m_host || !m_host->compute_screen_rects || addrs.empty()) return out;
         std::vector<PsdkScreenRectAbi> tmp(addrs.size());
         m_host->compute_screen_rects(addrs.data(), static_cast<int32_t>(addrs.size()), tmp.data());
@@ -2736,10 +3055,7 @@ public:
             ? m_abi->find_panel_by_string_id(parent, stringId) : 0;
     }
 
-    // ---- Optional tail (desktop 365+): control names and UI search. Both live on
-    // the HostAbi tail, so they are reached through m_host (never m_abi:
-    // UiServiceAbi is frozen), and each pointer is read only when the host's
-    // HostAbi covers it (size_bytes); HasControlNames / HasFindElements say so.
+    // Desktop 365+: control names and UI search.
     using MatchKind = UiMatchKind;
 
     bool HasControlNames() const {
@@ -2753,13 +3069,11 @@ public:
     // GetText return the LOCALIZED display text instead.
     std::string GetControlName(uintptr_t addr) const {
         if (!HasControlNames() || addr == 0) return {};
-        char stackBuf[128];
-        const size_t n = m_host->ui_get_control_name(addr, stackBuf, sizeof(stackBuf));
-        if (n == 0) return {};
-        if (n < sizeof(stackBuf)) return std::string(stackBuf, n);
-        std::vector<char> big(n + 1, '\0');
-        if (m_host->ui_get_control_name(addr, big.data(), big.size()) == 0) return {};
-        return std::string(big.data());   // a name that changed between the calls stays cut
+        // This getter answers the length without the NUL (0 = none).
+        return detail::ReadHostText<char>([&](char* buf, size_t size) {
+            const size_t length = m_host->ui_get_control_name(addr, buf, size);
+            return length == 0 ? size_t(0) : length + 1;
+        });
     }
 
     bool HasFindElements() const {
@@ -2786,17 +3100,67 @@ public:
         out.resize(found > 0 ? static_cast<size_t>(found < maxResults ? found : maxResults) : 0u);
         return out;
     }
+
+    // Desktop 438+: the tooltip the game shows now.
+
+    // Supported == false on a host older than this call. Status: 1 a tooltip is up (Shown); 0 none is; -1
+    // unreadable (also the value on an older host); -2 the host cannot read game memory now.
+    struct GameTooltip {
+        bool        Supported = false;
+        int         Status = -1;
+        bool        Shown = false;
+        TooltipKind Kind = TooltipKind::Other;
+        uintptr_t   Element = 0;          // the UI element under the mouse, or with the controller's focus on it
+        uintptr_t   TooltipElement = 0;   // the tooltip's own element; 0 when not known
+        uintptr_t   ItemEntity = 0;       // Item: read it now (ReadItemMods, ...), never keep it
+        int         PassiveId = -1;       // Passive: PassiveSkills.dat graph id (Path of Building's node id)
+        std::string PassiveName;          // Passive: PassiveSkills.dat Id ("strength12"; "Atlas..." on the atlas tree)
+        ScreenRect  Rect;                 // the tooltip's box; ok false when not known
+        ScreenRect  ElementRect;          // the box of Element
+        bool        ControllerUi = false;
+    };
+
+    bool HasGameTooltip() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, get_game_tooltip) +
+                   sizeof(m_host->get_game_tooltip) && m_host->get_game_tooltip;
+    }
+
+    // The tooltip the game shows for the mouse or for the controller's focus, read from the game on each call:
+    // cheap enough for once per frame. In the first frames of a hover Rect can still be the box of the hover
+    // before, and on an element's first hover ever it is not known: check Rect.ok, take it anew in every frame
+    // and never keep it. What the tooltip belongs to is right at once.
+    GameTooltip ReadGameTooltip() const {
+        GameTooltip result;
+        if (!HasGameTooltip()) return result;
+        result.Supported = true;
+        GameTooltipAbi abi{};
+        abi.size_bytes = static_cast<uint32_t>(sizeof(abi));
+        result.Status = m_host->get_game_tooltip(&abi);
+        if (result.Status != 1) return result;
+        result.Shown          = true;
+        result.Kind           = abi.kind == PSDK_TOOLTIP_ITEM ? TooltipKind::Item
+                              : abi.kind == PSDK_TOOLTIP_PASSIVE ? TooltipKind::Passive : TooltipKind::Other;
+        result.Element        = abi.owner_element;
+        result.TooltipElement = abi.tooltip_element;
+        result.ItemEntity     = abi.item_entity;
+        result.PassiveId      = abi.passive_id;
+        abi.passive_name[sizeof(abi.passive_name) - 1] = '\0';
+        result.PassiveName    = abi.passive_name;
+        result.Rect           = { abi.x, abi.y, abi.w, abi.h, (abi.flags & PSDK_TOOLTIP_HAS_RECT) != 0 };
+        result.ElementRect    = { abi.owner_x, abi.owner_y, abi.owner_w, abi.owner_h,
+                                  (abi.flags & PSDK_TOOLTIP_HAS_OWNER_RECT) != 0 };
+        result.ControllerUi   = (abi.flags & PSDK_TOOLTIP_CONTROLLER_UI) != 0;
+        return result;
+    }
 };
 
 // Project world/grid coordinates to screen and to the large/mini map.
 // Reached as ctx()->Render.
 class RenderService {
     const RenderServiceAbi* m_abi = nullptr;
-    const HostAbi*       m_host = nullptr;
 public:
-    void Init(const RenderServiceAbi* abi, const HostAbi* host) {
+    void Init(const RenderServiceAbi* abi, const HostAbi*) {
         m_abi = abi;
-        m_host = host;
     }
 
     bool WorldToScreen(float wx, float wy, float wz, float& sx, float& sy) const {
@@ -2897,7 +3261,7 @@ public:
     size_t SizeBytes() const { return ElementCount() * sizeof(float); }
 };
 
-// Walkability, terrain height, and loaded tile locations. Reached as ctx()->Terrain.
+// Walkability, terrain height, tile locations and rooms. Reached as ctx()->Terrain.
 class TerrainService {
     const TerrainServiceAbi* m_abi = nullptr;
     const HostAbi*        m_host = nullptr;
@@ -2918,9 +3282,8 @@ public:
         return HeightGridHandle{ raw };
     }
 
-    // One grid cell of the walkable grid. Hosts older than GetAreaRooms
-    // (AreaRooms::Supported == false) read the wrong byte here; on those,
-    // decode GetWalkableGrid() instead.
+    // One cell of the walkable grid. Hosts without GetAreaRooms (AreaRooms::Supported == false) read
+    // the wrong byte here: decode GetWalkableGrid() on those.
     bool IsWalkable(int gridX, int gridY) const {
         return m_abi && m_abi->is_walkable && m_abi->is_walkable(gridX, gridY) != 0;
     }
@@ -2948,16 +3311,11 @@ public:
             &c);
     }
 
-    // The current area's generated rooms (see AreaRoom), copied from one host
-    // publication. Ready == false while not in game, loading, or while the host
-    // is still reading the area's rooms: the area's rooms are not known yet, so
-    // do not keep using an older list; ask again later. Supported == false on a
-    // host older than this call. To copy only when the list changes, keep the
-    // last result and refresh it when GetAreaRoomsRevision() != its Revision.
-    // Routed through m_host (HostAbi tail), not m_abi (TerrainServiceAbi).
+    // The current area's generated rooms (see AreaRoom). Ready == false means they are not known yet: do
+    // not keep using an older list, ask again later. To copy only when the list changes, keep the last
+    // result and refresh it when GetAreaRoomsRevision() != its Revision.
     AreaRooms GetAreaRooms() const {
         AreaRooms result;
-        // Tail function: read the pointer only when the host's HostAbi covers it.
         if (!m_host || m_host->size_bytes < offsetof(HostAbi, enumerate_area_rooms) +
                 sizeof(m_host->enumerate_area_rooms) || !m_host->enumerate_area_rooms)
             return result;
@@ -2976,9 +3334,8 @@ public:
         return result;
     }
 
-    // Revision of the host's room list without copying it (no allocation):
-    // GetAreaRooms().Revision, i.e. 0 while the list is not ready and on a host
-    // older than GetAreaRooms. `ready` (optional) receives GetAreaRooms().Ready.
+    // GetAreaRooms().Revision without copying the rooms (no allocation), 0 while the list is not ready.
+    // `ready` (optional) receives GetAreaRooms().Ready.
     uint64_t GetAreaRoomsRevision(bool* ready = nullptr) const {
         if (ready) *ready = false;
         if (!m_host || m_host->size_bytes < offsetof(HostAbi, enumerate_area_rooms) +
@@ -3011,17 +3368,16 @@ public:
 
     std::wstring ReadStdWString(uintptr_t containerAddr) const {
         if (!m_abi || !m_abi->read_std_wstring) return {};
-        size_t needed = m_abi->read_std_wstring(containerAddr, nullptr, 0);
-        if (needed <= 1) return {};
-        std::wstring s;
-        s.resize(needed - 1);
-        m_abi->read_std_wstring(containerAddr, s.data(), needed);
-        return s;
+        return detail::ReadHostText<wchar_t>([&](wchar_t* buf, size_t size) {
+            return m_abi->read_std_wstring(containerAddr, buf, size);
+        });
     }
 
+    // The elements of a std::vector as raw bytes, at most maxElements: a result of exactly maxElements *
+    // elementSize bytes may be cut, so ask again with a larger maxElements.
     std::vector<uint8_t> ReadStdVector(uintptr_t containerAddr, int elementSize,
                                        int maxElements = 1024) const {
-        if (!m_abi || !m_abi->read_std_vector || elementSize <= 0) return {};
+        if (!m_abi || !m_abi->read_std_vector || elementSize <= 0 || maxElements <= 0) return {};
         std::vector<uint8_t> buf(static_cast<size_t>(maxElements) * elementSize);
         int32_t count = maxElements;
         if (!m_abi->read_std_vector(containerAddr, elementSize, buf.data(), &count))
@@ -3043,14 +3399,12 @@ public:
     }
 };
 
-// Write to the host log (Info / Warn / Error). Reached as ctx()->Log.
+// Write to the host log. Reached as ctx()->Log.
 class LogService {
     const LogServiceAbi* m_abi = nullptr;
-    const HostAbi*    m_host = nullptr;
 public:
-    void Init(const LogServiceAbi* abi, const HostAbi* host) {
+    void Init(const LogServiceAbi* abi, const HostAbi*) {
         m_abi = abi;
-        m_host = host;
     }
 
     void Log(const char* level, const char* message) const {
@@ -3062,11 +3416,24 @@ public:
     void Error(const char* message) const { Log("Error",   message); }
 };
 
-// Subscribe to host events (area change, frame, attach/detach); the returned
-// Token unsubscribes on destruct. Reached as ctx()->Events.
+// Host events: Frame runs on the render thread, the others on the host's game-reader thread. Keep the
+// Token of a subscription and pass it to Unsubscribe, normally in OnDisable: destroying a Token does
+// nothing. What is left is released only when the plugin is unloaded, and hosts up to desktop 425 call
+// it also while the plugin is off. Reached as ctx()->Events.
 class EventsService {
     const EventsServiceAbi* m_abi = nullptr;
-    std::map<uint64_t, std::function<void()>*> m_holders;
+
+    // One subscription's callback; the host keeps the raw pointer as its userdata. A call takes a
+    // reference of its own first, so the callback may unsubscribe itself (or be unsubscribed while
+    // it still runs on another thread) and lives until it returns.
+    struct Holder : std::enable_shared_from_this<Holder> {
+        explicit Holder(std::function<void()> cb) : callback(std::move(cb)) {}
+        std::function<void()> callback;
+    };
+    // Worker-thread callbacks may subscribe or unsubscribe too. Never held across a host call:
+    // unsubscribe waits for running callbacks, which may want it.
+    std::mutex m_mutex;
+    std::map<uint64_t, std::shared_ptr<Holder>> m_holders;
 public:
     struct Token {
         uint64_t Value = 0;
@@ -3084,33 +3451,28 @@ public:
     EventsService& operator=(EventsService&&) = delete;
 
     ~EventsService() {
-        if (m_abi && m_abi->unsubscribe) {
-            for (auto& kv : m_holders) {
-                m_abi->unsubscribe(kv.first);
-                delete kv.second;
-            }
-        } else {
-            for (auto& kv : m_holders) {
-                delete kv.second;
-            }
+        std::map<uint64_t, std::shared_ptr<Holder>> holders;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            holders.swap(m_holders);
         }
-        m_holders.clear();
+        if (m_abi && m_abi->unsubscribe)
+            for (const auto& kv : holders) m_abi->unsubscribe(kv.first);
     }
 
     Token Subscribe(EventKind kind, std::function<void()> cb) {
         if (!m_abi || !m_abi->subscribe) return {};
-        auto* holder = new std::function<void()>(std::move(cb));
-        uint64_t tok = m_abi->subscribe(
+        auto holder = std::make_shared<Holder>(std::move(cb));
+        const uint64_t tok = m_abi->subscribe(
             static_cast<PsdkEventKind>(kind),
             [](void* ud) {
-                (*static_cast<std::function<void()>*>(ud))();
+                const std::shared_ptr<Holder> running = static_cast<Holder*>(ud)->shared_from_this();
+                running->callback();
             },
-            holder);
-        if (!tok) {
-            delete holder;
-            return {};
-        }
-        m_holders[tok] = holder;
+            holder.get());
+        if (!tok) return {};
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_holders.emplace(tok, std::move(holder));
         return Token{ tok };
     }
 
@@ -3119,18 +3481,23 @@ public:
     Token OnGameAttached(std::function<void()> cb) { return Subscribe(EventKind::GameAttached, std::move(cb)); }
     Token OnGameDetached(std::function<void()> cb) { return Subscribe(EventKind::GameDetached, std::move(cb)); }
 
+    // Any thread, also from inside the callback itself.
     void Unsubscribe(Token tok) {
         if (!tok.Valid() || !m_abi || !m_abi->unsubscribe) return;
-        auto it = m_holders.find(tok.Value);
-        if (it == m_holders.end()) return;
+        std::shared_ptr<Holder> holder;   // released only after the host dropped the subscription
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const auto it = m_holders.find(tok.Value);
+            if (it == m_holders.end()) return;
+            holder = std::move(it->second);
+            m_holders.erase(it);
+        }
         m_abi->unsubscribe(tok.Value);
-        delete it->second;
-        m_holders.erase(it);
     }
 };
 
-// Per-plugin overlay requests (receive sleeping entities, capture overlay
-// input). Auto-cleared on unload. Reached as ctx()->Overlay.
+// Per-plugin overlay requests, dropped when the plugin is disabled or unloaded. Reached as
+// ctx()->Overlay.
 class OverlayService {
     const OverlayServiceAbi* m_abi = nullptr;
     const HostAbi*           m_host = nullptr;
@@ -3142,6 +3509,8 @@ public:
         m_plugin_token = token;
     }
 
+    // Also list the entities in the Useless state (an opened chest). The game's sleeping-entity map is
+    // SetEntityScanFlags.
     void SetIncludeSleepingEntities(bool enable) const {
         if (m_abi && m_abi->set_include_sleeping_entities) {
             m_abi->set_include_sleeping_entities(m_plugin_token, enable ? 1 : 0);
@@ -3154,29 +3523,22 @@ public:
         }
     }
 
-    // Optional tail (desktop 365+): reached through m_host (OverlayServiceAbi is
-    // frozen), the pointer read only when the host's HostAbi covers it.
     bool HasEntityScanFlags() const {
         return m_host && m_host->size_bytes >= offsetof(HostAbi, set_entity_scan_flags) +
                    sizeof(m_host->set_entity_scan_flags) && m_host->set_entity_scan_flags;
     }
 
-    // This plugin's wider entity scan (EntityScan::* bits; 0 drops it). Auto-
-    // cleared on disable / unload; clear it yourself when you no longer need it,
-    // the sleeping scan costs the host a fuller entity walk.
-    //   IncludeSleeping: the entity list also carries the sleeping map
-    //     (Entity::IsSleeping) and decoration ids; Useless entities still need
-    //     SetIncludeSleepingEntities.
-    //   StashObjects: GameService::EnumerateStashObjects answers (implies
-    //     IncludeSleeping).
-    // No-op on a host older than this call.
+    // Desktop 365+, no-op on an older host. This plugin's wider entity scan (EntityScan::* bits; 0 drops
+    // it). Clear it when you no longer need it: the sleeping scan costs the host a fuller entity walk.
+    //   IncludeSleeping: the entity list also carries the sleeping map (Entity::IsSleeping) and
+    //     decoration ids; Useless entities still need SetIncludeSleepingEntities.
+    //   StashObjects: GameService::EnumerateStashObjects answers (implies IncludeSleeping).
     void SetEntityScanFlags(uint32_t flags) const {
         if (HasEntityScanFlags()) m_host->set_entity_scan_flags(m_plugin_token, flags);
     }
 
-    // Optional tail (desktop 366+): informational windows with the host's gear menu
-    // (HostAbi::info_window_begin). Use PluginSDK::InfoWindow (PluginInfoWindow.h),
-    // which falls back to a plain ImGui window on an older host.
+    // Desktop 366+: informational windows with the host's gear menu. Use PluginSDK::InfoWindow
+    // (PluginInfoWindow.h), which falls back to a plain ImGui window on an older host.
     bool HasInfoWindows() const {
         return m_host && m_host->size_bytes >= offsetof(HostAbi, info_window_end) +
                    sizeof(m_host->info_window_end) && m_host->info_window_begin && m_host->info_window_end;
@@ -3231,7 +3593,7 @@ enum class GamepadOutputStatus : int32_t {
 struct GamepadState {
     GamepadOutputStatus Status = GamepadOutputStatus::Unsupported;
     int  Port = -1;            // XInput index (0-3); -1 for native controllers or unavailable output. Use Ready().
-    int  ControllerUi = -1;    // 1 the game shows its controller UI, 0 mouse / keyboard UI, -1 unknown
+    int  ControllerUi = -1;    // 1 the game shows its controller UI, 0 mouse / keyboard UI, -1 not in game or not known yet
     bool Requested = false;    // this plugin holds RequestOutput(true)
     bool Ready() const { return Status == GamepadOutputStatus::Ready; }
 };
@@ -3299,11 +3661,426 @@ public:
     }
 };
 
+// What the exchange functions answer (PSDK_EXCHANGE_*, plus Unsupported). Everything but Ok changed nothing.
+enum class ExchangeResult : int32_t {
+    Ok            = PSDK_EXCHANGE_OK,
+    BadArgument   = PSDK_EXCHANGE_BAD_ARGUMENT,
+    NotEnabled    = PSDK_EXCHANGE_NOT_ENABLED,
+    NoPermission  = PSDK_EXCHANGE_NO_PERMISSION,    // the user's switch in your plugin's tab is off
+    NoTrade       = PSDK_EXCHANGE_NO_TRADE,         // his key has no trade
+    NoPacketTrade = PSDK_EXCHANGE_NO_PACKET_TRADE,
+    NoServer      = PSDK_EXCHANGE_NO_SERVER,
+    SwitchedOff   = PSDK_EXCHANGE_SWITCHED_OFF,
+    NotReady      = PSDK_EXCHANGE_NOT_READY,
+    HeldByUser    = PSDK_EXCHANGE_HELD_BY_USER,     // he pressed Stop: wait for him, do not ask in a loop
+    NoSession     = PSDK_EXCHANGE_NO_SESSION,
+    SafetyStop    = PSDK_EXCHANGE_SAFETY_STOP,
+    GoldStop      = PSDK_EXCHANGE_GOLD_STOP,
+    Lobby         = PSDK_EXCHANGE_LOBBY,
+    TooSoon       = PSDK_EXCHANGE_TOO_SOON,
+    NoRule        = PSDK_EXCHANGE_NO_RULE,
+    RuleNotFound  = PSDK_EXCHANGE_RULE_NOT_FOUND,
+    RuleCount     = PSDK_EXCHANGE_RULE_COUNT,
+    RuleKind      = PSDK_EXCHANGE_RULE_KIND,
+    RuleItem      = PSDK_EXCHANGE_RULE_ITEM,
+    RuleAmount    = PSDK_EXCHANGE_RULE_AMOUNT,
+    RuleTotal     = PSDK_EXCHANGE_RULE_TOTAL,
+    RulePrice     = PSDK_EXCHANGE_RULE_PRICE,
+    PairHeld      = PSDK_EXCHANGE_PAIR_HELD,        // the game's refusals, or an order he ended (closed, or collected before the program saw how it ended): wait for tomorrow or for him
+    Failed        = PSDK_EXCHANGE_FAILED,
+    Unsupported   = -100,                           // a host older than desktop 430
+};
+
+// An English sentence for your log or a tooltip.
+inline const char* Describe(ExchangeResult result) {
+    switch (result) {
+        case ExchangeResult::Ok:            return "Done.";
+        case ExchangeResult::BadArgument:   return "The plugin asked for something the program does not know.";
+        case ExchangeResult::NotEnabled:    return "The plugin is turned off.";
+        case ExchangeResult::NoPermission:  return "The plugin may not trade. Allow it in its tab under Plugins.";
+        case ExchangeResult::NoTrade:       return "The key has no trade.";
+        case ExchangeResult::NoPacketTrade: return "The scan method is Packages and the key has no packet trade.";
+        case ExchangeResult::NoServer:      return "The licence cannot be confirmed right now. If this lasts, the plugin is turned off and its rules end.";
+        case ExchangeResult::SwitchedOff:   return "The Currency Exchange is switched off for now.";
+        case ExchangeResult::NotReady:      return "The Currency Exchange is not ready: its settings are not read yet or cannot be read.";
+        case ExchangeResult::HeldByUser:    return "You pressed Stop on the Currency Exchange page. Start the exchange there yourself, or allow the plugin again in its tab.";
+        case ExchangeResult::NoSession:     return "No account is signed in for Packages mode.";
+        case ExchangeResult::SafetyStop:    return "A trade safety stop stands.";
+        case ExchangeResult::GoldStop:      return "The gold is below the trade minimum.";
+        case ExchangeResult::Lobby:         return "The game is in the lobby.";
+        case ExchangeResult::TooSoon:       return "It is too soon after the last run, or after a refused order of these two items. Try again in a few minutes.";
+        case ExchangeResult::NoRule:        return "The plugin has no rule that is switched on.";
+        case ExchangeResult::RuleNotFound:  return "The plugin has no such rule.";
+        case ExchangeResult::RuleCount:     return "There is no room for another rule.";
+        case ExchangeResult::RuleKind:      return "A plugin's rule buys or sells, and keeps doing the one it began with.";
+        case ExchangeResult::RuleItem:      return "The exchange does not list this item, or the rule trades another one.";
+        case ExchangeResult::RuleAmount:    return "An order takes 1 to 999999 units.";
+        case ExchangeResult::RuleTotal:     return "A rule needs a total of 1 to 999999999 units.";
+        case ExchangeResult::RulePrice:     return "The price is out of range, or no order of this size can say it.";
+        case ExchangeResult::PairHeld:      return "The game refused orders of these two items, or one was closed or collected by you or by another program. A refusal ends tomorrow; both end when you start the exchange yourself or allow the plugin again.";
+        case ExchangeResult::Failed:        return "The program could not do it.";
+        case ExchangeResult::Unsupported:   return "This needs POE2Fixer 430 or newer.";
+    }
+    return "";
+}
+
+// English words for PSDK_EXCHANGE_RULE_* and PSDK_EXCHANGE_WHY_*, "" for a number of a newer host.
+inline const char* ExchangeStateText(int32_t state) {
+    switch (state) {
+        case PSDK_EXCHANGE_RULE_OFF:             return "switched off";
+        case PSDK_EXCHANGE_RULE_IDLE:            return "no run works on it";
+        case PSDK_EXCHANGE_RULE_WORKING:         return "about to place an order";
+        case PSDK_EXCHANGE_RULE_LISTED:          return "its order is open";
+        case PSDK_EXCHANGE_RULE_COLLECTING:      return "all traded, the last order waits to be collected";
+        case PSDK_EXCHANGE_RULE_WAITING:         return "waiting";
+        case PSDK_EXCHANGE_RULE_PAUSED:          return "refused by the game, paused until tomorrow";
+        case PSDK_EXCHANGE_RULE_CLOSED_BY_HAND:  return "its order was closed or collected by hand";
+        case PSDK_EXCHANGE_RULE_ELSEWHERE:       return "its order is open on another account or in another league";
+        case PSDK_EXCHANGE_RULE_DONE:            return "done";
+        case PSDK_EXCHANGE_RULE_REMOVED:         return "removed";
+        case PSDK_EXCHANGE_RULE_REMOVED_BY_USER: return "removed by the user";
+        case PSDK_EXCHANGE_RULE_NO_ROOM:         return "ended: the user's own rules needed its place";
+        case PSDK_EXCHANGE_RULE_WITHDRAWN:       return "ended: the permission was taken back";
+        case PSDK_EXCHANGE_RULE_PLUGIN_OFF:      return "ended: the plugin was turned off";
+    }
+    return "";
+}
+inline const char* ExchangeReasonText(int32_t reason) {
+    switch (reason) {
+        case PSDK_EXCHANGE_WHY_NOT_READY:      return "the session or the game is not ready";
+        case PSDK_EXCHANGE_WHY_PURCHASE:       return "a purchase goes first";
+        case PSDK_EXCHANGE_WHY_NOTHING_DUE:    return "nothing to do now";
+        case PSDK_EXCHANGE_WHY_NO_SLOTS:       return "every order slot is taken";
+        case PSDK_EXCHANGE_WHY_GOLD_RESERVE:   return "the gold is at the reserve";
+        case PSDK_EXCHANGE_WHY_GOLD_DAILY:     return "the day's gold limit is reached";
+        case PSDK_EXCHANGE_WHY_UNITS:          return "its daily limit or its total leaves no room for another order";
+        case PSDK_EXCHANGE_WHY_NO_FEE:         return "the game gave no fee";
+        case PSDK_EXCHANGE_WHY_NO_MARKET:      return "nobody offers this pair";
+        case PSDK_EXCHANGE_WHY_CROSS_GUARD:    return "the price is too far from the market";
+        case PSDK_EXCHANGE_WHY_PROTECTED:      return "what it pays with is in a protected cell";
+        case PSDK_EXCHANGE_WHY_RATIO:          return "no order can say this price for this amount";
+        case PSDK_EXCHANGE_WHY_NO_ROOM:        return "no free cell in the backpack";
+        case PSDK_EXCHANGE_WHY_STASH_FULL:     return "the stash is full";
+        case PSDK_EXCHANGE_WHY_NEXT_TRY:       return "the last try failed, the next one comes";
+        case PSDK_EXCHANGE_WHY_PAUSED:         return "paused until tomorrow";
+        case PSDK_EXCHANGE_WHY_NO_NPC:         return "no exchange NPC in the hideout";
+        case PSDK_EXCHANGE_WHY_NOT_IN_HIDEOUT: return "the character is not in the hideout";
+        case PSDK_EXCHANGE_WHY_BUSY:           return "a step is under way";
+        case PSDK_EXCHANGE_WHY_FEE_OVERFLOW:   return "the fee is more than the game can take";
+        case PSDK_EXCHANGE_WHY_UNPROVEN_ORDER: return "an open order may be its own";
+        case PSDK_EXCHANGE_WHY_CLOSED_BY_HAND: return "its order was closed or collected by hand";
+        case PSDK_EXCHANGE_WHY_FILL_UNKNOWN:   return "nobody saw what its order traded";
+        case PSDK_EXCHANGE_WHY_FLIP_AMOUNT:    return "the sale would ask too much for so few units";
+        case PSDK_EXCHANGE_WHY_NOT_COLLECTED:  return "what it sells is still in an order";
+        case PSDK_EXCHANGE_WHY_WINDOW_ENDING:  return "its schedule ends in minutes";
+    }
+    return "";
+}
+
+enum class ExchangeKind : int32_t { Sell = PSDK_EXCHANGE_SELL, Buy = PSDK_EXCHANGE_BUY, Flip = PSDK_EXCHANGE_FLIP };
+
+// A rule of your own. Prices are ForItem per 1 Item, percents are of the market's best competing price; six decimal
+// places count.
+struct ExchangeRuleRequest {
+    ExchangeKind Kind = ExchangeKind::Buy;   // Buy or Sell
+    uint32_t Item = 0;                       // ExchangeService::FindItem
+    uint32_t ForItem = 0;                    // what it is paid with, or sold for
+    uint32_t Amount = 1;                     // units of Item in one order
+    uint64_t Total = 0;                      // REQUIRED: units in all, then the rule is done
+    bool     AtMarket = true;                // Percent and the bounds, else Price
+    double   Price = 0.0;
+    double   Percent = 0.0;                  // +2.0: 2% above the market
+    double   MinPrice = 0.0;                 // 0 = no bound. Set MaxPrice for a Buy and MinPrice for a Sell: the
+    double   MaxPrice = 0.0;                 //   market can move while nobody looks
+    bool     Enabled = true;
+};
+
+struct ExchangeRule {
+    uint32_t Id = 0;
+    bool     Own = false;                    // yours; otherwise a rule of the user's
+    ExchangeKind Kind = ExchangeKind::Buy;
+    bool     Enabled = false;
+    int32_t  State = PSDK_EXCHANGE_RULE_IDLE;     // PSDK_EXCHANGE_RULE_*
+    int32_t  Reason = PSDK_EXCHANGE_WHY_NONE;     // PSDK_EXCHANGE_WHY_*
+    int32_t  GameCode = 0;
+    uint32_t Item = 0, ForItem = 0;
+    std::string ItemName, ForItemName;       // English, as Prices.LookupPrice takes them
+    std::string Name;                        // the user's name for a rule of his
+    uint32_t Amount = 0;
+    bool     AtMarket = false;
+    double   Price = 0.0, Percent = 0.0, MinPrice = 0.0, MaxPrice = 0.0;
+    uint64_t Total = 0;                      // 0: a rule of the user's
+    uint64_t Counted = 0;                    // traded, or asked by its open order: Total - Counted is left
+    uint64_t Traded = 0;
+    uint64_t UnitsToday = 0;
+    uint32_t LimitPerDay = 0;
+    bool Ended() const { return State >= PSDK_EXCHANGE_RULE_DONE; }
+
+    static ExchangeRule FromAbi(const ExchangeRuleAbi& a) {
+        ExchangeRule r;
+        r.Id = a.rule_id;
+        r.Own = a.owner == PSDK_EXCHANGE_OWNER_OWN;
+        r.Kind = static_cast<ExchangeKind>(a.kind);
+        r.Enabled = a.enabled != 0;
+        r.State = a.state;
+        r.Reason = a.reason;
+        r.GameCode = a.game_code;
+        r.Item = a.item;
+        r.ForItem = a.for_item;
+        if (a.item_name) r.ItemName = a.item_name;
+        if (a.for_item_name) r.ForItemName = a.for_item_name;
+        if (a.name) r.Name = a.name;
+        r.Amount = a.amount;
+        r.AtMarket = a.price_mode == PSDK_EXCHANGE_PRICE_MARKET;
+        r.Price = static_cast<double>(a.price_micro) / 1e6;
+        r.Percent = static_cast<double>(a.percent_micro) / 1e6;
+        r.MinPrice = static_cast<double>(a.min_micro) / 1e6;
+        r.MaxPrice = static_cast<double>(a.max_micro) / 1e6;
+        r.Total = a.total;
+        r.Counted = a.counted;
+        r.Traded = a.traded;
+        r.UnitsToday = a.units_today;
+        r.LimitPerDay = a.limit_per_day;
+        return r;
+    }
+};
+
+struct ExchangeOrder {
+    uint32_t Id = 0;                         // for this session; PlacedAt and the items name an order for good
+    uint64_t PlacedAt = 0;                   // unix seconds
+    uint32_t Selling = 0, Buying = 0;
+    std::string SellingName, BuyingName;     // English
+    uint32_t SellingTotal = 0, SellingLeft = 0;
+    uint32_t BuyingTotal = 0, BuyingReceived = 0;
+    uint32_t RatioBuying = 0, RatioSelling = 0;     // the order's price
+    uint32_t MarketBuying = 0, MarketSelling = 0;   // the market's with it; 0 : 0 for none
+    uint64_t Gold = 0;
+    int32_t  State = PSDK_EXCHANGE_ORDER_OPEN;      // PSDK_EXCHANGE_ORDER_*
+    int32_t  Owner = PSDK_EXCHANGE_OWNER_BY_HAND;   // PSDK_EXCHANGE_OWNER_*
+    uint32_t RuleId = 0;
+    bool     InLeague = true;
+
+    static ExchangeOrder FromAbi(const ExchangeOrderAbi& a) {
+        ExchangeOrder o;
+        o.Id = a.order_id;
+        o.PlacedAt = a.placed_at;
+        o.Selling = a.selling;
+        o.Buying = a.buying;
+        if (a.selling_name) o.SellingName = a.selling_name;
+        if (a.buying_name) o.BuyingName = a.buying_name;
+        o.SellingTotal = a.selling_total;
+        o.SellingLeft = a.selling_left;
+        o.BuyingTotal = a.buying_total;
+        o.BuyingReceived = a.buying_received;
+        o.RatioBuying = a.ratio_buying;
+        o.RatioSelling = a.ratio_selling;
+        o.MarketBuying = a.market_buying;
+        o.MarketSelling = a.market_selling;
+        o.Gold = a.gold;
+        o.State = a.state;
+        o.Owner = a.owner;
+        o.RuleId = a.rule_id;
+        o.InLeague = a.in_league != 0;
+        return o;
+    }
+};
+
+struct ExchangeStatus {
+    ExchangeResult Available = ExchangeResult::Unsupported;   // Ok, or why nothing can be read
+    ExchangeResult CanStart  = ExchangeResult::Unsupported;   // what Start() would answer now
+    bool Permission = false;      // the user allows your plugin to trade; only he can change it
+    bool HeldByUser = false;
+    bool OwnRun = false;          // you asked for a run and it still stands
+    int  OwnRules = 0, MaxOwnRules = 0;
+    int32_t RunState  = PSDK_EXCHANGE_RUN_STOPPED;   // PSDK_EXCHANGE_RUN_*
+    int32_t StartedBy = PSDK_EXCHANGE_BY_NOBODY;     // PSDK_EXCHANGE_BY_*
+    int32_t LastStop  = PSDK_EXCHANGE_STOP_NONE;     // PSDK_EXCHANGE_STOP_*
+    int32_t Reason    = PSDK_EXCHANGE_WHY_NONE;      // PSDK_EXCHANGE_WHY_*
+    bool PackagesMode = false;
+    bool OrdersKnown = false;
+    int  Slots = 0, SlotsFree = -1;
+    uint64_t GoldToday = 0;
+    int64_t  Gold = -1;
+    uint64_t Revision = 0;        // moves with everything the calls answer: compare it instead of the lists
+    std::string Plugins;          // the plugins that asked for the run
+    std::string StateText;        // the program's own words, in its language
+    std::string LastStopText;
+    bool Running() const { return RunState != PSDK_EXCHANGE_RUN_STOPPED; }
+};
+
+// Answer: Ok, or why the list is empty.
+struct ExchangeOrderList {
+    ExchangeResult Result = ExchangeResult::Unsupported;
+    uint64_t Revision = 0;
+    std::vector<ExchangeOrder> Orders;
+};
+struct ExchangeRuleList {
+    ExchangeResult Result = ExchangeResult::Unsupported;
+    uint64_t Revision = 0;
+    std::vector<ExchangeRule> Rules;   // the user's, then yours
+};
+
+// The program's Currency Exchange (desktop 430+), reached as ctx()->Exchange, from any thread. Reading needs a key with
+// trade. Trading also needs the user's permission for your plugin, a switch in its tab that is off until he sets it and
+// that shows once your plugin asked GetStatus(): show GetStatus().Permission in your settings and tell him where it is.
+// Never ask in a loop: Start answers why not, and GetStatus().CanStart says when it would work. Your rules live until
+// their total is traded or your plugin is turned off, which the program also does by itself while it cannot confirm the
+// licence (a longer loss of the connection). After OnEnable add only the rest: GetRule still answers for your last
+// rules, and Total - Counted is what is left. A restart of the program forgets them, so save what must outlive it. The
+// user's own options (gold reserve and daily limit, the guard against a price far from the market, protected cells while
+// trade runs, stash tabs, slots) hold for them too, and only he answers a refusal of the game or his own Close early.
+class ExchangeService {
+    const HostAbi* m_host = nullptr;
+    void*          m_plugin_token = nullptr;
+
+    // A decimal as the host counts it, or a value no field takes.
+    static int64_t Micro(double value) {
+        return value >= -1e12 && value <= 1e12 ? static_cast<int64_t>(value < 0 ? value * 1e6 - 0.5 : value * 1e6 + 0.5) : INT64_MIN;
+    }
+    static ExchangeRuleRequestAbi ToAbi(const ExchangeRuleRequest& rule) {
+        ExchangeRuleRequestAbi a{};
+        a.size_bytes = sizeof(a);
+        a.kind = static_cast<int32_t>(rule.Kind);
+        a.item = rule.Item;
+        a.for_item = rule.ForItem;
+        a.amount = rule.Amount;
+        a.enabled = rule.Enabled ? 1 : 0;
+        a.total = rule.Total;
+        a.price_mode = rule.AtMarket ? PSDK_EXCHANGE_PRICE_MARKET : PSDK_EXCHANGE_PRICE_EXACT;
+        a.price_micro = Micro(rule.Price);
+        a.percent_micro = Micro(rule.Percent);
+        a.min_micro = Micro(rule.MinPrice);
+        a.max_micro = Micro(rule.MaxPrice);
+        return a;
+    }
+    template <size_t N>
+    static std::string Text(char (&buf)[N]) {
+        buf[N - 1] = '\0';
+        return buf;
+    }
+
+public:
+    void Init(const HostAbi* host, void* token) {
+        m_host         = host;
+        m_plugin_token = token;
+    }
+
+    // The host has the exchange for plugins (all ten calls).
+    bool IsSupported() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, stop_exchange) + sizeof(m_host->stop_exchange) &&
+               m_host->get_exchange_status && m_host->enumerate_exchange_orders && m_host->enumerate_exchange_rules &&
+               m_host->get_exchange_rule && m_host->find_exchange_item && m_host->add_exchange_rule &&
+               m_host->update_exchange_rule && m_host->remove_exchange_rule && m_host->start_exchange && m_host->stop_exchange;
+    }
+
+    ExchangeStatus GetStatus() const {
+        ExchangeStatus s;
+        if (!IsSupported()) return s;
+        ExchangeStatusAbi a{};
+        a.size_bytes = sizeof(a);
+        s.Available = static_cast<ExchangeResult>(m_host->get_exchange_status(m_plugin_token, &a));
+        s.CanStart = static_cast<ExchangeResult>(a.can_start != 0 ? a.can_start : PSDK_EXCHANGE_FAILED);
+        s.Permission = a.permission != 0;
+        s.HeldByUser = a.held_by_user != 0;
+        s.OwnRun = a.own_run != 0;
+        s.OwnRules = a.own_rules;
+        s.MaxOwnRules = a.max_own_rules;
+        if (s.Available != ExchangeResult::Ok) return s;
+        s.RunState = a.run_state;
+        s.StartedBy = a.started_by;
+        s.LastStop = a.last_stop;
+        s.Reason = a.reason;
+        s.PackagesMode = a.packages_mode != 0;
+        s.OrdersKnown = a.orders_known != 0;
+        s.Slots = a.slots;
+        s.SlotsFree = a.slots_free;
+        s.GoldToday = a.gold_today;
+        s.Gold = a.gold;
+        s.Revision = a.revision;
+        s.Plugins = Text(a.plugins);
+        s.StateText = Text(a.state_text);
+        s.LastStopText = Text(a.last_stop_text);
+        return s;
+    }
+
+    // The account's orders as the game listed them last, by hand and of other rules too.
+    ExchangeOrderList GetOrders() const {
+        ExchangeOrderList list;
+        if (!IsSupported()) return list;
+        const int32_t rc = m_host->enumerate_exchange_orders(m_plugin_token,
+            [](const ExchangeOrderAbi* o, void* ud) -> int32_t {
+                if (o) static_cast<std::vector<ExchangeOrder>*>(ud)->push_back(ExchangeOrder::FromAbi(*o));
+                return 1;
+            }, &list.Orders, &list.Revision);
+        list.Result = rc < 0 ? static_cast<ExchangeResult>(rc) : ExchangeResult::Ok;
+        return list;
+    }
+
+    // The user's rules and yours, with what each one does now. Never another plugin's.
+    ExchangeRuleList GetRules() const {
+        ExchangeRuleList list;
+        if (!IsSupported()) return list;
+        const int32_t rc = m_host->enumerate_exchange_rules(m_plugin_token,
+            [](const ExchangeRuleAbi* r, void* ud) -> int32_t {
+                if (r) static_cast<std::vector<ExchangeRule>*>(ud)->push_back(ExchangeRule::FromAbi(*r));
+                return 1;
+            }, &list.Rules, &list.Revision);
+        list.Result = rc < 0 ? static_cast<ExchangeResult>(rc) : ExchangeResult::Ok;
+        return list;
+    }
+
+    // One of your rules, also after it ended (your last 16): State says how, Traded how far it came.
+    ExchangeResult GetRule(uint32_t ruleId, ExchangeRule& out) const {
+        if (!IsSupported()) return ExchangeResult::Unsupported;
+        ExchangeRuleAbi a{};
+        a.size_bytes = sizeof(a);
+        const auto result = static_cast<ExchangeResult>(m_host->get_exchange_rule(m_plugin_token, ruleId, &a));
+        if (result == ExchangeResult::Ok) out = ExchangeRule::FromAbi(a);
+        return result;
+    }
+
+    // The item's number by its metadata path (the best way: the path of an item you read) or by its name, English or as
+    // the game shows it. 0 when the exchange does not list it.
+    uint32_t FindItem(const std::string& pathOrName) const {
+        uint32_t hash = 0;
+        return IsSupported() && m_host->find_exchange_item(pathOrName.c_str(), &hash) == PSDK_EXCHANGE_OK ? hash : 0;
+    }
+
+    // Adds a rule of your own; its id into *ruleId on Ok. It works in every run of the user's, and in yours.
+    ExchangeResult AddRule(const ExchangeRuleRequest& rule, uint32_t* ruleId = nullptr) const {
+        if (ruleId) *ruleId = 0;
+        if (!IsSupported()) return ExchangeResult::Unsupported;
+        const ExchangeRuleRequestAbi a = ToAbi(rule);
+        uint32_t id = 0;
+        const auto result = static_cast<ExchangeResult>(m_host->add_exchange_rule(m_plugin_token, &a, &id));
+        if (ruleId) *ruleId = id;
+        return result;
+    }
+    // Price, amount, total and the switch: another item or the other direction is another rule.
+    ExchangeResult UpdateRule(uint32_t ruleId, const ExchangeRuleRequest& rule) const {
+        if (!IsSupported()) return ExchangeResult::Unsupported;
+        const ExchangeRuleRequestAbi a = ToAbi(rule);
+        return static_cast<ExchangeResult>(m_host->update_exchange_rule(m_plugin_token, ruleId, &a));
+    }
+    ExchangeResult RemoveRule(uint32_t ruleId) const {
+        return IsSupported() ? static_cast<ExchangeResult>(m_host->remove_exchange_rule(m_plugin_token, ruleId)) : ExchangeResult::Unsupported;
+    }
+
+    // Asks for a run. Ok when one is on or about to begin, or the reason why not. It never signs an account in.
+    ExchangeResult Start() const {
+        return IsSupported() ? static_cast<ExchangeResult>(m_host->start_exchange(m_plugin_token)) : ExchangeResult::Unsupported;
+    }
+    // You want no run any more. The user's own run goes on, with your rules in it: remove or switch them off to stop them.
+    ExchangeResult Stop() const {
+        return IsSupported() ? static_cast<ExchangeResult>(m_host->stop_exchange(m_plugin_token)) : ExchangeResult::Unsupported;
+    }
+};
+
 // The game client's language as the host knows it (LanguageService::GameLanguage).
 struct GameLanguageInfo {
     std::string gameCode = "en";       // Languages.dat code: "en", "fr", "de", "pt-BR", "ru", "th",
                                        // "zh-TW", "zh-CN", "es", "ko-KR", "ja-JP"
-    std::string csdName  = "English";  // .csd block name: the language of FormatStatDescriptionLang
+    std::string csdName  = "English";  // .csd block name: the `language` of Inventory.FormatStatLocalized
     uint64_t    revision = 0;          // moves only when the game language changes
     bool        known    = false;      // false on an older host (English assumed)
 };
@@ -3479,9 +4256,31 @@ struct PriceStatus { bool loaded=false; int totalItems=0;
                      float divineInChaos=0, exaltedInChaos=0;
                      int catsOk=0, catsPending=0, catsFailed=0; };
 
+// Where the prices come from. Unknown: an older host, or a source this header does not know.
+enum class PriceSource : int32_t {
+    Unknown   = PSDK_PRICE_SOURCE_UNKNOWN,
+    PoeNinja  = PSDK_PRICE_SOURCE_POE_NINJA,
+    Poe2Scout = PSDK_PRICE_SOURCE_POE2SCOUT,
+};
+// The source's own name, the same in every language; "" for Unknown.
+inline const char* PriceSourceName(PriceSource source) {
+    return source == PriceSource::PoeNinja ? "poe.ninja" : source == PriceSource::Poe2Scout ? "poe2scout" : "";
+}
+struct PriceOrigin { PriceSource source=PriceSource::Unknown; std::string league; };
+
 class PricesService {
     const PricesServiceAbi* m_abi = nullptr;
     const HostAbi*          m_host = nullptr;
+
+    // The host's cached icon file of a priced name, an absolute UTF-8 path; "" when it has none. A path
+    // Windows opens (under MAX_PATH UTF-16 units) takes up to three bytes per unit.
+    std::string IconPath(const char* name) const {
+        if (!m_host || !m_host->lookup_price_icon) return {};
+        char path[MAX_PATH * 3 + 1];
+        path[0] = '\0';
+        return m_host->lookup_price_icon(name, path, static_cast<int32_t>(sizeof(path))) ? std::string(path) : std::string();
+    }
+
 public:
     void Init(const PricesServiceAbi* abi, const HostAbi* host) { m_abi = abi; m_host = host; }
 
@@ -3492,11 +4291,7 @@ public:
         if (m_abi->lookup_price(name.c_str(), &a)) {
             r.found = a.found != 0; r.chaos = a.chaos; r.divine = a.divine; r.exalt = a.exalt;
             r.category = a.category;
-            if (m_host && m_host->lookup_price_icon) {
-                char ip[260] = {};
-                if (m_host->lookup_price_icon(name.c_str(), ip, (int32_t)sizeof(ip)))
-                    r.iconPath = ip;
-            }
+            r.iconPath = IconPath(name.c_str());
         }
         return r;
     }
@@ -3531,18 +4326,34 @@ public:
             a.category[sizeof(a.category) - 1] = '\0';
             r.found = true; r.chaos = a.chaos; r.divine = a.divine; r.exalt = a.exalt;
             r.category = a.category;
-            if (name[0] && m_host->lookup_price_icon) {
-                char ip[260] = {};
-                if (m_host->lookup_price_icon(name, ip, static_cast<int32_t>(sizeof(ip))))
-                    r.iconPath = ip;
-            }
+            if (name[0]) r.iconPath = IconPath(name);
         }
         return r;
     }
 
+    // The host tells the league and the source of its prices (desktop 429+).
+    bool HasOrigin() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, get_prices_origin) + sizeof(m_host->get_prices_origin) &&
+               m_host->get_prices_origin;
+    }
+
+    // The league and the source of the loaded prices; while nothing is loaded, the selected ones. The
+    // source can differ from the selected one: when that site does not answer, the other one's prices are
+    // loaded. league is the exact name the source gives it ("HC Conquerors of Wraeclast"), "" while none
+    // is known. Unknown and "" on an older host. Ask again when GetRevision() changes, not on every frame.
+    PriceOrigin GetOrigin() const {
+        PriceOrigin origin;
+        if (!HasOrigin()) return origin;
+        char league[256] = {};
+        const int32_t source = m_host->get_prices_origin(league, static_cast<int32_t>(sizeof(league)));
+        league[sizeof(league) - 1] = '\0';
+        origin.league = league;
+        if (source == PSDK_PRICE_SOURCE_POE_NINJA || source == PSDK_PRICE_SOURCE_POE2SCOUT)
+            origin.source = static_cast<PriceSource>(source);
+        return origin;
+    }
+
     uint64_t GetRevision() const {
-        // This optional callback extends the previously required host prefix.
-        // Check the complete pointer's extent before accessing an older table.
         if (!m_host || m_host->size_bytes < offsetof(HostAbi, get_prices_revision) + sizeof(m_host->get_prices_revision))
             return 0;
         return m_host->get_prices_revision ? m_host->get_prices_revision() : 0;
@@ -3569,19 +4380,18 @@ struct Runeshape {
     std::string anchorName;
     int         rewardCount = 0;
     int         bestIndex   = -1;
-    std::vector<int> propagatingSlots;  // slot(s) whose rune propagates (0.5.4)
-    // Best recipe-combination weight at this station (user per-rune weights,
-    // Radar -> RuneShape tab; 0 when the user has no weights configured).
+    std::vector<int> propagatingSlots;  // slot(s) whose rune propagates
+    // Best recipe-combination weight at this station (the user's per-rune weights, Radar -> RuneShape
+    // tab; 0 when none are configured).
     int         comboWeight = 0;
-    // Anchor rune identity: Expedition2Runes row index (-1 = anchor-less
-    // unique station) and the anchor's slot position (0-based).
+    // Expedition2Runes row index of the anchor rune (-1 = anchor-less unique station) and its slot
+    // (0-based).
     int         anchorRuneIdx = -1;
     int         anchorPos     = 0;
-    // Collected or broken/unavailable — the host hides it on the radar;
-    // overlays should gray it out.
+    // Collected or broken/unavailable: the host hides it on the radar, overlays should gray it out.
     bool        completed     = false;
-    // Per-slot rune indices of the best-priced recipe (empty = unknown; show
-    // just the anchor rune in its slot). -1 entries = empty slots.
+    // Per-slot rune indices of the best-priced recipe (of the best weight when none has a price); -1 =
+    // empty slot. Empty vector = unknown: show just the anchor rune in its slot.
     std::vector<int> bestRunes;
 };
 
@@ -3592,29 +4402,21 @@ struct RuneshapeReward {
     float       unitChaos  = 0.f;
     float       totalChaos = 0.f;
     bool        priced     = false;
-    // Rune propagation (0.5.4): rune(s) at this recipe's propagating slot(s).
-    std::string propagatingRunes;            // e.g. "Power" / "Cold, Time"; "" if none
+    std::string propagatingRunes;            // rune(s) at the propagating slot(s): "Power" / "Cold, Time"; "" if none
     int         propagatingCount   = 0;
     bool        propagatingHasRare = false;  // any propagating rune is rare ("purple")
-    // Combination weight of THIS recipe: sum of the user's per-rune weights
-    // over its slots (Radar -> RuneShape tab).
-    int         comboWeight        = 0;
-    // Number of rune slots in this recipe (recipe size).
-    int         recipeSize         = 0;
+    int         comboWeight        = 0;      // sum of the user's per-rune weights over this recipe's slots
+    int         recipeSize         = 0;      // rune slots in this recipe
 };
 
-// Runeshape devices and their per-entity reward lists.
-// Reached as ctx()->Runeshape.
+// Runeshape devices and their rewards. Reached as ctx()->Runeshape.
 class RuneshapeService {
     const RuneshapeServiceAbi* m_abi  = nullptr;
-    const HostAbi*             m_host = nullptr;
 public:
-    void Init(const RuneshapeServiceAbi* abi, const HostAbi* host) {
-        m_abi  = abi;
-        m_host = host;
+    void Init(const RuneshapeServiceAbi* abi, const HostAbi*) {
+        m_abi = abi;
     }
 
-    // Collect all resolved Runeshape devices.
     std::vector<Runeshape> Runeshapes() const {
         std::vector<Runeshape> out;
         if (!m_abi || !m_abi->enumerate_runeshapes) return out;
@@ -3646,7 +4448,6 @@ public:
         return out;
     }
 
-    // Collect rewards for a specific Runeshape entity.
     std::vector<RuneshapeReward> Rewards(uint64_t entityId) const {
         std::vector<RuneshapeReward> out;
         if (!m_abi || !m_abi->enumerate_rewards) return out;
@@ -3674,45 +4475,40 @@ public:
     }
 };
 
-// ---------------------------------------------------------------------------
-// Atlas service — live endgame-atlas panel data (nodes / per-anchor adjacency
-// / selection vectors / Rite line seed / eligibility weights), read host-side
-// through the GameLibrary atlas offsets. See PsdkAtlasNodeDetail for the
-// per-node cost model: request only the detail bits a hot path needs.
-// ---------------------------------------------------------------------------
+// Live endgame-atlas panel data. PsdkAtlasNodeDetail says what each detail bit costs per node: ask only
+// for the bits a hot path needs.
 
-// One atlas node (owned view of AtlasNodeAbi). Grid coords are stable per map;
-// the node ADDRESSES churn every frame as the atlas UI rebuilds.
+// One atlas node (owned view of AtlasNodeAbi). Grid coords are stable per map; the node ADDRESSES change
+// every frame.
 struct AtlasNode {
     int         gridX = 0;
     int         gridY = 0;
     uintptr_t   uiAddress    = 0;   // node UI widget (Ui.ComputeScreenRect target)
     uintptr_t   extraAddress = 0;   // per-node data record
-    uint32_t    marker   = 0;       // Record detail: Rite line-map type (0x47B = non-reward)
-    uint32_t    flags    = 0;       // Record detail: bit0 AccessibleNow, bit1 Completed
+    uint32_t    marker   = 0;       // Record detail: Rite line-map type up to PoE2 0.5; 0 on every node since 1.0
+    uint32_t    flags    = 0;       // Record detail: raw type / icon byte, no progress flags (use mapState)
     int         biome    = 0;       // UiState detail: EndGameMapBiomes _rid
-    int         mapState = 0;       // UiState detail: low 2 bits; bit1 = completed
+    int         mapState = 0;       // UiState detail: & 3 = 0 closed, 1 open, 2 failed (entered, not completed), 3 completed
     std::string name;               // Name detail: display name ("" unresolved)
 };
 
-// One per-anchor adjacency entry (the Rite "conn table"). Neighbour slot
-// order is preserved — the reward fn's neighbour rank derives from it.
+// One per-anchor adjacency entry (the Rite "conn table"). Slot order is preserved: the reward function's
+// neighbour rank derives from it.
 struct AtlasConnection {
     int x = 0, y = 0;                             // anchor map grid
     std::vector<std::pair<int, int>> neighbors;   // linked grids (up to 5)
 };
 
 struct AtlasGridPoint { int x = 0, y = 0; };
-// One RAW weight row; keys repeat across rows — dedup-sum client-side.
+// One RAW weight row; keys repeat across rows: sum them.
 struct AtlasWeight    { int key = 0; int value = 0; };
 
+// Reached as ctx()->Atlas.
 class AtlasService {
     const AtlasServiceAbi* m_abi  = nullptr;
-    const HostAbi*         m_host = nullptr;
 public:
-    void Init(const AtlasServiceAbi* abi, const HostAbi* host) {
-        m_abi  = abi;
-        m_host = host;
+    void Init(const AtlasServiceAbi* abi, const HostAbi*) {
+        m_abi = abi;
     }
 
     // Atlas panel address; 0 = panel absent (not in game / UI not built).
@@ -3720,8 +4516,8 @@ public:
         return (m_abi && m_abi->get_panel) ? m_abi->get_panel() : 0;
     }
 
-    // All atlas nodes. detail = PSDK_ATLAS_NODE_* bits; the default skips the
-    // expensive names — resolve those lazily via GetNodeName().
+    // All atlas nodes. detail = PSDK_ATLAS_NODE_* bits; the default skips the expensive names: resolve
+    // those lazily with GetNodeName().
     std::vector<AtlasNode> Nodes(
             int detail = PSDK_ATLAS_NODE_RECORD | PSDK_ATLAS_NODE_UISTATE) const {
         std::vector<AtlasNode> out;
@@ -3748,8 +4544,7 @@ public:
         return out;
     }
 
-    // The per-anchor adjacency table (viewport-dependent: grows/shrinks with
-    // the loaded atlas region).
+    // The per-anchor adjacency table of the loaded atlas region (it grows and shrinks with the view).
     std::vector<AtlasConnection> Connections() const {
         std::vector<AtlasConnection> out;
         if (!m_abi || !m_abi->enumerate_connections) return out;
@@ -3773,8 +4568,9 @@ public:
         return out;
     }
 
-    // which = 0 -> selection A (revealed Rite-line "purple" maps),
-    // which = 1 -> selection B (picked anchors, in pick order).
+    // which = 1 -> B: the picked anchors, in pick order. which = 0 -> A: with a Rite line active
+    // (GetLineSeed() != 0) the line's maps the game offers, else the valid targets of an item's
+    // "Select N maps" view.
     std::vector<AtlasGridPoint> Selection(int which) const {
         std::vector<AtlasGridPoint> out;
         if (!m_abi || !m_abi->get_selection) return out;
@@ -3796,7 +4592,7 @@ public:
         return seed;
     }
 
-    // Raw eligibility-weight rows; stat keys depend on the game build.
+    // Raw eligibility-weight rows; the keys are runtime stat keys and move with the game build.
     std::vector<AtlasWeight> Weights() const {
         std::vector<AtlasWeight> out;
         if (!m_abi || !m_abi->enumerate_weights) return out;
@@ -3821,24 +4617,17 @@ public:
     }
 };
 
-// ---------------------------------------------------------------------------
-// Sekhema service — Trial of the Sekhemas floor-map data (room graph /
-// choices / content FK rows) plus the StateMachine flag reads trial objects
-// need, read host-side through the GameLibrary SekhemaTrial offsets. The
-// graph calls take the trial panel UI address explicitly: keep your own panel
-// discovery (ProbeFloor is the cheap per-node BFS pre-filter) or start from
-// GetPanel(), the host's direct child-index resolution.
-// ---------------------------------------------------------------------------
+// The Trial of the Sekhemas floor map plus the StateMachine flags trial objects need. The graph calls
+// take the trial panel's UI address: GetPanel() answers the host's, or find it yourself with ProbeFloor.
 
-// Floor header: per-run dynamic state (choices/counter) + per-layer room
-// counts of the static graph. (counter & 7) = choices made.
+// Floor header: the per-run state plus the per-layer room counts of the static graph.
 struct SekhemaFloor {
     bool      valid = false;
     uintptr_t floorData  = 0;        // resolved FloorData base (change signal)
     int       layerCount = 0;
     std::vector<int>     roomCounts; // rooms per layer
     std::vector<uint8_t> choices;    // per-layer chosen room index; 0xFF = none
-    uint8_t   counter = 0;
+    uint8_t   counter = 0;           // (counter & 7) = choices made
 };
 
 // One room of the static floor graph (immutable for a whole floor).
@@ -3848,9 +4637,8 @@ struct SekhemaRoom {
     std::vector<int> connections;    // room indices in the NEXT layer
 };
 
-// One resolved content FK pair. Dispatch on tablePath and read only the field
-// meaningful for that table (SanctumRooms -> rowId, SanctumPersistentEffects
-// -> rowName) — the other may hold noise where the row layout differs.
+// One resolved content FK pair. Dispatch on tablePath and use only the string that table has
+// (SanctumRooms -> rowId, SanctumPersistentEffects -> rowName): the other may hold noise.
 struct SekhemaContentFk {
     uintptr_t   rowAddress   = 0;    // DAT row object (identity/change signal)
     uintptr_t   tableAddress = 0;    // DAT table object
@@ -3859,33 +4647,29 @@ struct SekhemaContentFk {
     std::string rowName;             // localized display name
 };
 
-// One content entry: which (layer, room) it decorates + its FK pairs. The
-// target indices are delivered as read — bounds-check against the graph
-// before joining.
+// One content entry: which (layer, room) it decorates + its FK pairs. The target is delivered as read:
+// check it against the graph before joining.
 struct SekhemaContentEntry {
     int layer = 0;
     int roomIndex = 0;
     std::vector<SekhemaContentFk> fks;   // up to 3
 };
 
+// Reached as ctx()->Sekhema.
 class SekhemaService {
     const SekhemaServiceAbi* m_abi  = nullptr;
-    const HostAbi*           m_host = nullptr;
 public:
-    void Init(const SekhemaServiceAbi* abi, const HostAbi* host) {
-        m_abi  = abi;
-        m_host = host;
+    void Init(const SekhemaServiceAbi* abi, const HostAbi*) {
+        m_abi = abi;
     }
 
-    // Host-resolved trial panel (the trial panel under GameUI, floor-object gated);
-    // 0 = absent / controller mode / not in game.
+    // The trial panel the host finds while a floor is loaded; 0 = none / controller UI / not in game.
     uintptr_t GetPanel() const {
         return (m_abi && m_abi->get_panel) ? m_abi->get_panel() : 0;
     }
 
-    // Cheap probe: the layer count of the FloorData resolving from uiAddress,
-    // 0 = not a trial floor. Use as the per-node pre-filter when BFS-scanning
-    // the UI tree for the panel.
+    // Cheap probe for your own search of the UI tree: the layer count when uiAddress carries a trial
+    // floor, else 0.
     int ProbeFloor(uintptr_t uiAddress) const {
         return (m_abi && m_abi->probe_floor)
             ? static_cast<int>(m_abi->probe_floor(uiAddress)) : 0;
@@ -3977,8 +4761,8 @@ public:
         return used ? 1 : 0;
     }
 
-    // One shared-state VALUE (8 bytes per define_shared_state entry, define
-    // order — door open/activate states). False when out of range/unreadable.
+    // One shared-state VALUE by its place among the define_shared_state entries (door open/activate
+    // states). False when out of range or unreadable.
     bool GetStateMachineValue(uintptr_t stateMachineAddress, int index,
                               uint64_t& outValue) const {
         outValue = 0;
@@ -3988,8 +4772,7 @@ public:
                                               &outValue) != 0;
     }
 
-    // A UI element's StringId StdWString as UTF-8 — the field trial-HUD leaves
-    // render their numbers into (NOT the Ui.GetText field). "" when empty.
+    // The element's localized text, the same field as Ui.GetText but cut at 255 bytes: prefer GetText.
     std::string GetUiStringId(uintptr_t uiAddress) const {
         if (!m_abi || !m_abi->get_ui_string_id) return {};
         char buf[256] = {};
@@ -4019,33 +4802,31 @@ struct Context {
     SekhemaService    Sekhema;
     GamepadService    Gamepad;      // desktop 366+: Gamepad.IsSupported()
     LanguageService   Lang;         // desktop 371+: Lang.IsSupported(); English on an older host
+    ExchangeService   Exchange;     // desktop 430+: Exchange.IsSupported()
     void* ImGuiContext = nullptr;
     void* D3DDevice    = nullptr;
 };
 
 }
 
-// Wires the host ABI into a plugin instance. Auto-emitted in your DLL when
-// PLUGIN_EXPORTS is defined (the inline definition is at the bottom of this
-// file) — you never call this yourself.
+// Wires the host ABI into a plugin instance; emitted in your DLL when PLUGIN_EXPORTS is defined. The
+// host calls it, never you.
 extern "C" PLUGIN_API void PluginSDK_AttachHost(
     PluginSDK::Plugin* p, const HostAbi* abi, const char* directory);
 
-// The host binds your ImGui context before every DrawUI and DrawSettings call
-// (desktop 366+): with Settings -> "Separate menu window" the two run in DIFFERENT
-// ImGui contexts (DrawUI in the in-game overlay's, DrawSettings in the menu window's),
-// one frame each per loop iteration. Emitted by POEFIXER_PLUGIN_INFO (it needs imgui.h):
-// it sets ctx()->ImGuiContext and makes that context current in your own ImGui copy.
-// Never call it yourself; keep binding ctx()->ImGuiContext at your own entry points too.
+// The host binds your ImGui context before every DrawUI and DrawSettings call (desktop 366+): with
+// Settings -> "Separate menu window" the two run in DIFFERENT ImGui contexts, DrawUI in the in-game
+// overlay's, DrawSettings in the menu window's. Emitted by POEFIXER_PLUGIN_INFO (it needs imgui.h): it
+// sets ctx()->ImGuiContext and makes that context current in your own ImGui copy. Never call it
+// yourself; keep binding ctx()->ImGuiContext at your own entry points too.
 extern "C" PLUGIN_API void PluginSDK_BindImGui(PluginSDK::Plugin* p, void* imguiContext);
 // Writes ctx()->ImGuiContext for PluginSDK_BindImGui (the field is private to Plugin).
 inline void PluginSDK_SetImGuiContextField(PluginSDK::Plugin* p, void* imguiContext);
 
 namespace PluginSDK {
 
-// Base class for every plugin. Subclass it, implement GetName(), and override
-// the hooks you need. The host owns the instance (created via your exported
-// CreatePlugin) — never delete it yourself. Reach the host through ctx().
+// Base class for every plugin. The host owns the instance (created by your CreatePlugin): never delete
+// it yourself.
 class Plugin {
 public:
     virtual ~Plugin() = default;
@@ -4066,18 +4847,19 @@ public:
     // ctx()->ImGuiContext first; gate work on ctx()->Game.IsInGame() as needed.
     virtual void DrawUI() {}
 
-    // Persist configuration; the host may call this on shutdown.
+    // Persist configuration. Called about once a minute while the plugin is on, before OnDisable, and at
+    // shutdown.
     virtual void SaveSettings() {}
 
     // Return true if DrawUI renders an in-game overlay (vs. windows only).
     virtual bool WantsOverlay() const { return false; }
 
-    // ABI version this plugin was built against; the host checks it on load.
+    // The SDK version this plugin was compiled against. The host does not call it: it reads
+    // PluginInfoAbi::sdk_version (POEFIXER_PLUGIN_INFO) before CreatePlugin.
     int GetSDKVersion() const { return PLUGIN_SDK_VERSION; }
 
 protected:
 
-    // The host API. Call services as ctx()->Game, ctx()->Entities, etc.
     const Context* ctx() const { return &m_ctx; }
 
     // This plugin's folder as UTF-8. Prefer DirectoryPath() for a Unicode-safe
@@ -4098,7 +4880,7 @@ protected:
         return std::filesystem::path(wide);
     }
 
-    // False if the host ABI is incompatible (older host) — services are inert.
+    // False when the host is too old for this SDK: every service is inert then.
     bool HostCompatible() const { return m_host_compatible; }
 
 private:
@@ -4121,7 +4903,7 @@ inline void PluginSDK_AttachHost(PluginSDK::Plugin* p,
     p->m_host_compatible =
         (abi != nullptr
          && abi->version == PLUGIN_SDK_VERSION
-         // All earlier services remain required; the price revision tail is optional.
+         // Everything before get_prices_revision is required, the tail from it on is optional.
          && abi->size_bytes >= offsetof(HostAbi, get_prices_revision));
     if (!p->m_host_compatible) return;
 
@@ -4143,6 +4925,7 @@ inline void PluginSDK_AttachHost(PluginSDK::Plugin* p,
     p->m_ctx.Sekhema   .Init(&abi->sekhema,    abi);
     p->m_ctx.Gamepad   .Init(abi, p);
     p->m_ctx.Lang      .Init(abi);
+    p->m_ctx.Exchange  .Init(abi, p);
     p->m_ctx.ImGuiContext = abi->imgui_context;
     p->m_ctx.D3DDevice    = abi->d3d_device;
     // The plugin's lang/ folder and the host's UI language (PluginI18n.h): English until the

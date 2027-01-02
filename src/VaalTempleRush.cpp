@@ -1888,6 +1888,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "VaalTempleRush",
     "Vaal Temple Rush",
-    "0.6.2",
+    "0.6.3",
     "satriop271",
     "Vaal Temple Atziri Rush: Deep Room-Wedge Loop Guard, Pre-Architect Bait, Directed Placement, Frame-1 Auto-ID.")
